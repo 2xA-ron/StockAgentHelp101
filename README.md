@@ -1,6 +1,7 @@
 # StockHelpAgent101 — Public Demo
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Author](https://img.shields.io/badge/Author-2xA--ron-blue.svg)](https://github.com/2xA-ron)
 
 > **This is a public, portfolio-showcase build.** It runs entirely offline on synthetic,
 > fictional data — no brokerage account, no live market data, no real API keys, no real
@@ -128,6 +129,11 @@ portfolio holding shown is synthetic — none of it is real market data or a rea
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Author
+
+Built and maintained by **Aaron** ([@2xA-ron](https://github.com/2xA-ron)). This repository and its
+commit history are the original, sole work of this author.
 
 ## Chat tab
 
