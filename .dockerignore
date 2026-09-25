@@ -1,0 +1,12 @@
+.env
+.env.example
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+.git
+.pytest_cache
+README.md
+migrations
+StockHelpAgent101.zip

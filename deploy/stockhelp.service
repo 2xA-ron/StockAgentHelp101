@@ -1,0 +1,26 @@
+# Optional: start StockHelp//101 automatically when you log in (systemd *user* unit).
+#
+# Install (nothing here is done for you):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/stockhelp.service ~/.config/systemd/user/
+#   # edit WorkingDirectory below if the project lives somewhere else
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now stockhelp.service
+#   # to keep it running when you are logged out (optional):  loginctl enable-linger $USER
+#
+# Uninstall:  systemctl --user disable --now stockhelp.service && rm ~/.config/systemd/user/stockhelp.service
+#
+# The Docker containers (Postgres/Redis) already restart on boot via `restart: unless-stopped`.
+[Unit]
+Description=StockHelp//101 (API, dashboard, monitor)
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/StockHelpAgent101
+ExecStart=%h/StockHelpAgent101/start.sh
+ExecStop=%h/StockHelpAgent101/stop.sh
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,90 @@
+analysis:
+  # Optional "Linux lens": adds Linux-ecosystem signals (kernel/GitHub/patents) to the score and to
+  # the Analyze page.  Off by default; the app is a general stock research tool.
+  linux_lens: false
+  innovation: true            # R&D intensity/growth (SEC EDGAR) + research output (OpenAlex); keyless
+  weights:
+    financial: 0.45
+    setup: 0.30               # price/valuation setup score (same one Scout, alerts and Plan use)
+    innovation: 0.10          # only for companies that report R&D; others are "not applicable"
+    linux_contribution: 0.15  # only used when linux_lens is true
+    market_position: 0.10     # only used when linux_lens is true
+
+thresholds:
+  buy: 0.75
+  sell: 0.25
+  hold: 0.50
+
+risk_management:
+  max_position_size_percent: 20.0   # a 5% cap is $4 on an $80 account; revisit as the account grows
+  stop_loss_percent: 10.0
+  max_drawdown_percent: 15.0
+  min_cash_reserve_percent: 10.0
+
+machine_learning:
+  model_type: "random_forest"
+  lookback_days: 252
+  retrain_interval_days: 30
+
+backtesting:
+  initial_cash: 100000
+  rebalance_days: 30
+  commission_pct: 0.1
+
+alerts:
+  enabled: true
+  channels:
+    - console
+    - redis
+
+watchlist:
+  - NVDA
+  - INTC
+  - IBM
+  - MSFT
+  - GOOGL
+  - AMZN
+  - META
+  - TSLA
+
+data_sources:
+  linux_kernel:
+    base_url: "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+    mirror: "https://github.com/torvalds/linux"
+  github:
+    base_url: "https://api.github.com"
+    per_page: 100
+  sec_edgar:
+    base_url: "https://www.sec.gov"
+  finance:
+    provider: "yfinance"
+
+monitor:
+  interval_minutes: 30        # how often the background monitor scans
+  pause_between_symbols_s: 3  # be polite to the free news/price sources
+  cheap_off_high_pct: 15      # "price is low": at least this far below the 52-week high
+  min_buzz: 65                # news coverage must be heating up (0-100)
+  min_recent_sentiment: 0.05  # ...and the recent headlines net positive
+  strong_min_opportunity: 55  # STRONG also needs the technical setup to be turning up
+  dedupe_hours: 24            # don't repeat the same signal for a symbol inside this window
+
+review:
+  add_min_opportunity: 55     # only suggest adding when the setup score is at least this
+  add_min_news_sentiment: 0.0 # ...and recent headline tone is not negative
+  thesis_check_sentiment: -0.2 # recent tone this negative flags a position for review
+
+allocation:
+  min_opportunity: 55         # a stock must score at least this to be considered for new money
+  min_news_sentiment: 0.0     # ...with recent headline tone at or above this
+  thesis_check_sentiment: -0.2 # tone this negative excludes a stock you hold (re-check it instead)
+  min_ticket: 5               # smallest purchase, in dollars, worth making (Robinhood allows fractional shares from $1)
+  deposit_tiers: [0, 25, 50, 100, 250, 500, 1000]   # deposit scenarios to compare
+
+wide_scan:
+  enabled: true
+  shortlist_size: 30          # cheapest, best-setting-up small/mid-caps that get the news + fundamentals check each scan
+  interval_hours: 24          # how often to re-rank the whole S&P 400/600 by price (takes ~2-3 minutes)
+  min_off_high_pct: 15        # must be at least this far below the 52-week high to be a candidate
+
+ml:
+  refresh_days: 14            # retrain the return model this often (it is validated out of sample on every retrain)

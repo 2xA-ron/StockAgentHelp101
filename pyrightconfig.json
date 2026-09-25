@@ -1,0 +1,7 @@
+{
+  "include": ["src", "backend", "tests"],
+  "exclude": ["venv", ".venv", "__pycache__"],
+  "extraPaths": ["."],
+  "pythonVersion": "3.11",
+  "reportMissingImports": "warning"
+}
