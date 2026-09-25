@@ -1,5 +1,7 @@
 # StockHelpAgent101 — Public Demo
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 > **This is a public, portfolio-showcase build.** It runs entirely offline on synthetic,
 > fictional data — no brokerage account, no live market data, no real API keys, no real
 > companies. There is no "real" version to log into here; see [`DEMO.md`](DEMO.md) for a
@@ -122,6 +124,10 @@ python main.py --backtest NVDA   # backtest a symbol
 This project is analysis and decision support only. It does not place orders, and nothing it
 outputs is financial advice. This build is a public demo: every price, filing, headline and
 portfolio holding shown is synthetic — none of it is real market data or a real account.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## Chat tab
 
