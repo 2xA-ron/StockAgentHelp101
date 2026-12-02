@@ -24,6 +24,7 @@ a model that shows skill in a backtest can still fail live.  This is decision su
 
 from __future__ import annotations
 
+import io
 import json
 import time
 from datetime import datetime, timezone
@@ -35,7 +36,7 @@ import pandas as pd
 
 from src.analysis.indicators import macd, rsi, sma
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_bytes, atomic_write_text, cache_root, read_cache_bytes, read_cache_text
 
 MODEL_DIR = cache_root()
 MODEL_PATH = MODEL_DIR / "return_model.joblib"
@@ -224,16 +225,17 @@ def run_training(cfg: Optional[Dict[str, Any]] = None, universe: Optional[List[s
     holdout = downloader(universe[n: 2 * n], 100, cfg["period"]) if len(universe) >= 2 * n else None   # never used to train or choose
     model, meta = train(downloader(universe[:n], 100, cfg["period"]), cfg, holdout)
     meta["seconds"] = round(time.time() - started, 1)
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     if model is not None:
-        joblib.dump(model, MODEL_PATH)
-    META_PATH.write_text(json.dumps(meta))
+        buffer = io.BytesIO()
+        joblib.dump(model, buffer)
+        atomic_write_bytes(MODEL_PATH, buffer.getvalue())          # temp file + rename, inside the cache
+    atomic_write_text(META_PATH, json.dumps(meta))
     return meta
 
 
 def load_meta(path: Path = META_PATH) -> Optional[Dict[str, Any]]:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(read_cache_text(path))
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(data["generated_at"])).total_seconds() / 86400
     except (OSError, ValueError, KeyError):
         return None
@@ -255,7 +257,7 @@ def predict_latest(close: pd.Series, volume: pd.Series, model_path: Path = MODEL
     """Model's expected next-`horizon`-day return (fraction) for the latest bar, or None if there is no model / not enough history."""
     try:
         import joblib
-        model = joblib.load(model_path)
+        model = joblib.load(io.BytesIO(read_cache_bytes(model_path)))
     except Exception:
         return None
     if close is None or len(close) < 260:

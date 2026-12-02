@@ -122,6 +122,9 @@ class NewsSentimentCollector:
     def __init__(self, api_key: Optional[str] = None, provider: Optional[str] = None):
         self.api_key = api_key or os.getenv("NEWS_API_KEY")
         self.provider = (provider or os.getenv("NEWS_PROVIDER", "rss")).lower()
+        from src.demo_data import is_demo_mode
+        if is_demo_mode():
+            self.provider = "demo (synthetic)"      # reported as the headline source: never "rss" in the demo
         self.session = requests.Session()
 
     def fetch_headlines(self, query: str, page_size: int = 20) -> List[Dict[str, Any]]:

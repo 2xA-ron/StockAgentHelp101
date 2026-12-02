@@ -32,3 +32,6 @@ loguru>=0.7.0
 
 # Date / Time
 python-dateutil>=2.8.2
+
+# Testing (development only; not needed to run the demo)
+pytest>=8.0

@@ -31,7 +31,7 @@ import pandas as pd
 
 from src.analysis.indicators import macd, sma
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_text, cache_root, read_cache_text
 
 EVIDENCE_PATH = cache_root() / "evidence.json"
 
@@ -155,14 +155,13 @@ def run_study(cfg: Optional[Dict[str, Any]] = None, universe: Optional[List[str]
     started = time.time()
     result = build_evidence(downloader(sample, 100, cfg["period"]), cfg)
     result["seconds"] = round(time.time() - started, 1)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result))
+    atomic_write_text(path, json.dumps(result))
     return result
 
 
 def load_evidence(path: Path = EVIDENCE_PATH) -> Optional[Dict[str, Any]]:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(read_cache_text(path))
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(data["generated_at"])).total_seconds() / 86400
     except (OSError, ValueError, KeyError):
         return None

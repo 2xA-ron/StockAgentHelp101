@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_text, cache_root, read_cache_text
 
 SHORTLIST_PATH = cache_root() / "shortlist.json"
 
@@ -129,14 +129,13 @@ def run_wide_scan(cfg: Optional[Dict[str, Any]] = None, universe: Optional[List[
         "generated_at": _now_iso(), "universe_size": len(universe), "with_history": len(histories),
         "seconds": round(time.time() - started, 1), "candidates": candidates,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result))
+    atomic_write_text(path, json.dumps(result))
     return result
 
 
 def load_shortlist(path: Path = SHORTLIST_PATH) -> Optional[Dict[str, Any]]:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(read_cache_text(path))
     except (OSError, ValueError):
         return None
     try:

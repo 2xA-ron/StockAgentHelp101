@@ -1,64 +1,82 @@
 # Demo walkthrough script (for recording)
 
-A narrated storyboard for a 3-4 minute screen recording of the `public-demo` branch. Everything
-shown is synthetic (`DEMO_MODE=true`): fictional company names, generated prices/financials/news, and
-a seeded fictional portfolio. Nothing here is real market data or a real brokerage account.
+A narrated storyboard for a 3-4 minute screen recording of this repository's demo. Everything shown is
+synthetic (`DEMO_MODE=true`): fictional companies and tickers, generated prices, financials and
+headlines, and a seeded fictional portfolio. Nothing here is real market data or a real brokerage
+account, and the dashboard says so on every page.
 
 ## Setup (before recording)
 
 ```bash
-git checkout public-demo
-python -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+python -m venv venv && venv/bin/pip install -r requirements.txt
 ./start_demo.sh
 ```
 
-Open <http://localhost:8511> in a clean browser window (no bookmarks bar, 1280x800+ recommended).
-Pick the "Sumi" (dark) or "Washi" (light) theme, whichever reads better on camera.
+The demo keeps all of its state in memory and writes nothing to disk, so every start of `start_demo.sh`
+begins from the same state and takes are repeatable. To reset between takes, stop the demo and start it
+again. The script returns once the API has built the demo state and the dashboard is ready.
+Open <http://localhost:8511> in a clean browser window (no bookmarks bar, 1280x800 or larger).
+Pick the "Washi" (light) or "Sumi" (dark) theme, whichever reads better on camera. The choice lasts for
+the browser session (it is also kept in the page's `?theme=` URL parameter).
 
 ## Shot list
 
-1. **Cold open — Overview tab (10s)**
-   - Say: "This is StockHelpAgent101 — a personal stock research agent that scores companies, tracks
-     a portfolio, and flags 'cheap and heating up' setups. Advisory only — it never places a trade."
-   - Show the sidebar: portfolio total value, cash, 3 positions.
-   - Click **Review** to run the holdings review; point out the ADD/HOLD/REVIEW verdicts and reasons.
+1. **Cold open: Overview tab (15s)**
+   - Point out the "Demo · synthetic data" notice at the top.
+   - Say: "StockHelpAgent101 is a personal stock research agent. It scores companies, reviews a
+     portfolio, and flags 'cheap and heating up' setups. It's advisory only and never places a trade."
+   - The holdings review is already filled in: HRBL is **ADD** (its setup is turning up, with room under
+     its score-scaled target and the 20% hard cap), QNTX is **REVIEW** (down about 16%, past its 10%
+     stop-loss), and VLMR is **HOLD** (already over the position cap).
 
 2. **Signal feed (15s)**
-   - Click **Scan** in the Signal feed card.
-   - Say: "It scans the watchlist and a shortlist of underdog small/mid-caps for stocks that are well
-     below their 52-week high with news coverage heating up — a screening aid, not a prediction."
-   - Expand one "Suggested amount" idea card to show the dollar suggestion and its reasons.
+   - Show the STRONG alert for CRVN from the startup scan, then expand "Suggested amount for CRVN".
+   - Say: "It flags a stock only when it's well below its 52-week high and news coverage is heating
+     up with a positive tone. It's a screening aid, not a prediction."
+   - Optionally press **Scan** to run the check again.
 
-3. **Analyze tab — deep dive (60-90s)**
-   - Type a ticker (e.g. `NVDA`) and click **Analyze**.
-   - Say: "This pulls financials, a technical setup score, valuation, and a news-buzz read into one
-     verdict." Point out: investment score, opportunity score, HOLD/BUY/SELL badge, the price chart
-     with MA50/MA200/RSI.
-   - Scroll to the news/buzz gauge and the (optional) Linux-ecosystem footprint card if enabled.
-   - Click **Log decision** once to show the "what actually happened" feedback loop, or skip if time
-     is short.
+3. **Plan tab (20s)**
+   - Press **Build plan**. Say: "The Plan tab turns cash into a concrete allocation: what's eligible,
+     how much goes to each name, and whether the position cap and cash reserve hold."
+   - Show the buy ideas, and the note that VLMR is over its cap.
 
-4. **Plan tab (20s)**
-   - Say: "The Plan tab turns a deposit into a concrete allocation: what's eligible, how much per
-     name, and whether the position cap is respected."
-   - Show a deposit-tier scenario.
+4. **Analyze tab (45-60s)**
+   - `CRVN` is prefilled. Press **Analyze**.
+   - Say: "This pulls fundamentals, a technical setup score, valuation and a news-buzz read into one
+     verdict." Point out the investment and opportunity scores, the price chart with MA50, MA200 and
+     RSI, and the news gauge.
+   - Note that the ML view says "not available": the return model is deliberately not trained on
+     synthetic prices.
+   - Optionally press **Log it** to show the decision log.
 
-5. **Scout tab (10s)**
-   - Say: "Scout ranks the whole small/mid-cap universe by price setup alone, cheaply, to build the
-     shortlist the Overview signal feed draws from."
+5. **Scout tab (15s)**
+   - Press **Scout**. Say: "Scout ranks a small/mid-cap universe by price setup to find underdogs. In
+     the demo that universe is 30 fictional companies standing in for the S&P 400/600."
 
-6. **Chat tab (optional, 15s — skip if no LLM endpoint configured)**
-   - Ask: "Is NVDA worth a look?" Show that every number it states came from a tool call in the same
-     conversation (the tool-call trace is visible in the UI).
+6. **News tab (10s)**
+   - Press **Scan the wire** for CRVN: a coverage surge in the last 24 hours, with a tone score for
+     every headline. The headlines are generated, and the page says so.
 
 7. **Close (10s)**
-   - Say: "Everything here — prices, financials, filings, news, the portfolio — is synthetic in this
-     public demo; the real app talks to live, keyless public data sources and a read-only Robinhood
-     connection with no order-placing capability at all."
-   - Show the GitHub repo URL / README.
+   - Show the **Chat (off)** tab: "In the full app an assistant answers only by calling these same
+     tools. It's off here, so nothing is sent to a hosted model."
+   - Say: "Everything in this demo is synthetic and runs offline. The real app uses keyless public
+     data sources and an optional read-only Robinhood connection, with no ability to place orders."
+   - Show the GitHub repo URL and README.
 
 ## Recording tips
 
-- Use 1080p, 30fps; keep mouse movement slow and deliberate.
-- Pause 1-2s after each click before narrating so cuts are clean if you edit later.
-- Trim dead air (page load spinners) in post; the app responds in 1-3s per action.
+- Record at 1080p, 30fps, and keep mouse movement slow and deliberate.
+- Pause 1-2s after each click before narrating, so cuts are clean if you edit later.
+- Most actions answer in 1-3s; Build plan and Scout take a few seconds. Trim spinners in post.
+
+## Sizing note
+
+The demo's Review sizing previously treated remaining room under the hard position cap as the amount
+available to add. That ignored the smaller conviction-scaled target, so the seeded HRBL position could
+be offered five whole shares ($136.75) despite only about $37.34 of room below its target. Review now
+limits an addition to the conviction target minus the existing position, then rounds down to whole
+shares; for this fixture it suggests one share ($27.35). Plan intentionally keeps its fractional-dollar
+allocation behavior, so its approximately $37.34 HRBL amount can differ from Review's whole-share
+suggestion. This correction is confined to the demo repository; the original application implementation
+is unchanged.

@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 
@@ -23,12 +24,22 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from src import ui_theme as ui
+from src.demo_data import INSTRUMENTS, atomic_write_text, is_demo_mode, read_cache_text
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
 API_KEY = os.getenv("API_KEY", "")
 HEADERS = {"X-API-Key": API_KEY} if API_KEY else {}
 
 RELOGIN_CMD = "python -m src.robinhood_reader --login"
+
+# Demo mode (synthetic data).  True if this process or its API says so; main() refuses to render demo
+# labels over a live API.  `say(live, demo)` picks the wording that is true for the running mode.
+DEMO = is_demo_mode()
+DEMO_DEFAULT_SYMBOL = "CRVN"
+
+
+def say(live: str, demo: str) -> str:
+    return demo if DEMO else live
 
 
 # ----------------------------------------------------------------------------- API
@@ -57,10 +68,19 @@ def api_delete(path):
 
 
 def api_online() -> bool:
-    try:
-        return requests.get(f"{API_URL}/health", timeout=3).ok
-    except requests.RequestException:
-        return False
+    return backend_mode() is not None
+
+
+def backend_mode():
+    """'demo' or 'live' as reported by the API's /health, or None if it can't be reached (checked once per run)."""
+    if "_backend_mode" not in st.session_state.get("_run_cache", {}):
+        try:
+            resp = requests.get(f"{API_URL}/health", timeout=3)
+            mode = (resp.json().get("mode") or "live") if resp.ok else None
+        except (requests.RequestException, ValueError):
+            mode = None
+        st.session_state.setdefault("_run_cache", {})["_backend_mode"] = mode
+    return st.session_state["_run_cache"]["_backend_mode"]
 
 
 def html(markup: str):
@@ -78,7 +98,8 @@ def store(key, default=None):
 
 def explain_error(e: Exception) -> str:
     if isinstance(e, requests.ConnectionError):
-        return "Cannot reach the backend. Start everything with ./start.sh"
+        return say("Cannot reach the backend. Start everything with ./start.sh",
+                   "Cannot reach the demo backend. Start it with ./start_demo.sh")
     if isinstance(e, requests.HTTPError) and e.response is not None:
         try:
             return str(e.response.json().get("detail", e))
@@ -172,6 +193,8 @@ def portfolio_fit(symbol):
 def sidebar():
     with st.sidebar:
         html(ui.brand(T, sidebar=True))
+        if DEMO:
+            html('<div class="demo-tag">' + ui.pill("Demo · synthetic data", "warn") + "</div>")
         keys = list(ui.THEMES)
         st.segmented_control("Theme", keys, default=T.key, key="theme", label_visibility="collapsed",
                              format_func=lambda k: ui.THEMES[k].label.split()[0],
@@ -183,8 +206,8 @@ def sidebar():
         except Exception:
             status = {}
         source = status.get("active_source")
-        html(ui.pill("API online" if online else "API offline", "good" if online else "bad")
-             + ui.pill({"robinhood": "Robinhood · live", "manual": "Manual portfolio"}.get(source, "No portfolio"),
+        html(ui.pill(say("API online", "Demo API online") if online else "API offline", "good" if online else "bad")
+             + ui.pill({"robinhood": "Robinhood · live", "manual": say("Manual portfolio", "Fictional portfolio")}.get(source, "No portfolio"),
                        {"robinhood": "good", "manual": "warn"}.get(source, "bad")))
 
         st.markdown("### Portfolio")
@@ -261,6 +284,9 @@ def sidebar():
             else:
                 st.caption("None set. Add one from the Analyze tab.")
         st.divider()
+        if DEMO:
+            st.caption("Public demo: every figure is synthetic. Edits you make here change only this demo's "
+                       "sample data, and it resets when the demo restarts.")
         st.caption("Analysis and decision support only. It never places orders, and nothing here is financial advice.")
 
 
@@ -286,7 +312,7 @@ def holding_card(r):
         top[2].markdown(ui.bar(weight, "accent" if (weight or 0) > 5 else "info",
                                f"{weight:.0f}% of portfolio" if weight is not None else "weight n/a"), unsafe_allow_html=True)
         if r["action"] == "ADD":
-            note("success", f"Within your limits: up to {r['add_shares']} more share(s) ({ui.money(r['add_dollars'])}).")
+            note("success", f"Within your limits: up to {r['add_shares']} whole share(s) ({ui.money(r['add_dollars'])}).")
         html(ui.reasons(r.get("reasons") or []))
 
 
@@ -302,7 +328,10 @@ def idea_card(idea):
     c[1].markdown(ui.kpi("To act on it, add", ui.money(dep, 0) if dep else "nothing", f"cash now {ui.money(f.get('cash_now'))}; keeps your {f.get('reserve_pct', 10):.0f}% reserve" if dep else "your cash already covers it", "warn" if dep else "good"), unsafe_allow_html=True)
     c[2].markdown(ui.kpi("Then it would be", f"{idea['weight_after_pct']:.0f}%", "of your portfolio", "info"), unsafe_allow_html=True)
     st.write("")
-    if idea.get("caution"):
+    if DEMO and not idea.get("evidence"):
+        # The app's caution for "no evidence" says history shows no edge; in the demo no history was studied.
+        note("warning", "No historical study runs in the demo, so treat this as something to research, not a signal.")
+    elif idea.get("caution"):
         note("warning", idea["caution"])
     st.markdown("**Why**")
     html(ui.reasons(idea.get("why") or []))
@@ -330,7 +359,8 @@ def idea_card(idea):
             for line in idea.get("caveats") or []:
                 note("caption", "• " + line)
     else:
-        note("caption", "No historical study available yet (the monitor builds one automatically).")
+        note("caption", say("No historical study available yet (the monitor builds one automatically).",
+                            "Not computed in the demo: a historical study over synthetic prices would mean nothing."))
 
 
 def shortlist_panel():
@@ -343,17 +373,23 @@ def shortlist_panel():
     title = f"Underdog shortlist ({len(cands)})" if cands else "Underdog shortlist (not built yet)"
     with st.expander(title):
         if sl.get("generated_at"):
-            note("caption", f"Cheapest, best-setting-up of {sl.get('with_history', '?')} small/mid-caps, ranked by price alone "
-                            f"({sl['age_hours']:.0f}h ago). The monitor checks news and fundamentals for these every scan.")
+            note("caption", f"Cheapest, best-setting-up of {sl.get('with_history', '?')} "
+                            + say("small/mid-caps", "fictional small/mid-caps")
+                            + f", ranked by price alone ({sl['age_hours']:.0f}h ago). "
+                            + say("The monitor checks news and fundamentals for these every scan.",
+                                  "The Scan button checks news and fundamentals for these."))
             html(ui.table(
                 [("symbol", "Symbol", "text"), ("score", "Setup", "bar"), ("off", "Off high", "pct"), ("rsi", "RSI", "num"),
                  ("turning", "Turning", "text"), ("price", "Price", "money")],
                 [{"symbol": c["symbol"], "score": c["score"], "off": c["off_high_pct"], "rsi": c.get("rsi"),
                   "turning": ", ".join(c.get("turning") or []) or "—", "price": c.get("price")} for c in cands]))
         else:
-            st.caption("The monitor builds this automatically on its first run (a few minutes).")
-        if st.button("Rebuild now", key="wide_scan_btn", help="Re-rank the whole S&P 400/600 by price (a few minutes)"):
-            with st.spinner("Downloading prices for about a thousand stocks…"):
+            st.caption(say("The monitor builds this automatically on its first run (a few minutes).",
+                           "Not built yet. Press Rebuild now (a few seconds on the demo's 30 fictional stocks)."))
+        if st.button("Rebuild now", key="wide_scan_btn",
+                     help=say("Re-rank the whole S&P 400/600 by price (a few minutes)",
+                              "Re-rank the demo's 30 fictional small/mid-caps by price")):
+            with st.spinner(say("Downloading prices for about a thousand stocks…", "Ranking the demo universe…")):
                 try:
                     api_post("/monitor/wide-scan", timeout=600)
                 except Exception as e:
@@ -361,7 +397,20 @@ def shortlist_panel():
             st.rerun()
 
 
+def run_review():
+    try:
+        st.session_state["review"] = api_get("/portfolio/review")
+        st.session_state.pop("review_error", None)
+    except Exception as e:
+        st.session_state["review_error"] = explain_error(e)
+
+
 def overview_tab():
+    if DEMO and not st.session_state.get("_auto_review_done"):
+        # A visitor should land on a populated overview, not on empty tiles: review once per session, automatically.
+        st.session_state["_auto_review_done"] = True
+        with st.spinner("Reviewing the demo portfolio…"):
+            run_review()
     review = store("review")
     alerts = None
     try:
@@ -371,7 +420,8 @@ def overview_tab():
 
     with st.container(key="kpis-overview"):
         k = st.columns(4)
-    alert_kpi = ui.kpi("Alerts", len(alerts) if alerts is not None else "—", "since the monitor started",
+    alert_kpi = ui.kpi("Alerts", len(alerts) if alerts is not None else "—",
+                       say("since the monitor started", "from demo scans (no background monitor)"),
                        "accent" if alerts else "muted")
     if review:
         holds = review["reviews"]
@@ -395,13 +445,10 @@ def overview_tab():
         with st.container(key="hdr-holdings"):
             head = st.columns([3, 1])
         head[0].markdown("### Holdings review")
+        st.caption("Review adds whole shares to a conviction-based target; Plan allocations may use fractional dollars.")
         if head[1].button("Review", key="review_btn", width="stretch", help="Checks each holding against news, price setup and your limits"):
             with st.spinner("Checking each holding…"):
-                try:
-                    st.session_state["review"] = api_get("/portfolio/review")
-                    st.session_state.pop("review_error", None)
-                except Exception as e:
-                    st.session_state["review_error"] = explain_error(e)
+                run_review()
             st.rerun()
         if store("review_error"):
             html('<div class="empty"><b>No portfolio to review</b>' + ui.esc(store("review_error")) + "</div>")
@@ -416,7 +463,8 @@ def overview_tab():
         with st.container(key="hdr-signals"):
             head = st.columns([3, 1])
         head[0].markdown("### Signal feed")
-        if head[1].button("Scan", key="scan_btn", width="stretch", help="Run the news + price monitor now"):
+        if head[1].button("Scan", key="scan_btn", width="stretch",
+                          help=say("Run the news + price monitor now", "Run the news + price check once, on the synthetic data")):
             with st.spinner("Scanning headlines and prices…"):
                 try:
                     result = api_post("/monitor/scan")
@@ -427,9 +475,14 @@ def overview_tab():
         st.caption("Flags a stock only when it's well below its 52-week high **and** news coverage is heating up with positive tone. "
                    "A screening aid, not a prediction.")
         shortlist_panel()
+        if DEMO:
+            note("caption", "Background monitoring is off in this demo. Alerts below come from the scan run when the "
+                            "demo started, or from pressing Scan.")
         if not alerts:
-            html('<div class="empty"><b>No alerts yet</b>The monitor scans every 30 minutes. Quiet is normal: '
-                 "the filter is deliberately strict.</div>")
+            html(say('<div class="empty"><b>No alerts yet</b>The monitor scans every 30 minutes. Quiet is normal: '
+                     "the filter is deliberately strict.</div>",
+                     '<div class="empty"><b>No alerts yet</b>Press Scan to run the news + price check now. Quiet is '
+                     "normal: the filter is deliberately strict.</div>"))
         else:
             with st.container(border=True):
                 for a in alerts[:8]:
@@ -465,8 +518,10 @@ def overview_tab():
 
     st.write("")
     with st.expander("Decision log — your track record"):
-        st.caption("Every decision you logged (Analyze tab), with the real price move since. Not a score you can "
-                   "game: bad calls show up here exactly like good ones.")
+        st.caption(say("Every decision you logged (Analyze tab), with the real price move since. Not a score you can "
+                       "game: bad calls show up here exactly like good ones.",
+                       "Every decision you logged (Analyze tab), with the price move since. Demo prices are a fixed "
+                       "synthetic series, so moves stay at zero here; in the full app they are real market moves."))
         try:
             log = api_get("/decisions")
         except Exception as e:
@@ -636,12 +691,20 @@ def ml_note(ml):
                         f"t {ml['ic_t_stat']:.1f}), so its number is not shown as a forecast.")
 
 
+def demo_ticker_hint():
+    """In the demo only fictional tickers have data; list them so visitors know what to type."""
+    if DEMO:
+        note("caption", "Demo tickers (all fictional): " + ", ".join(INSTRUMENTS) + ". Real tickers return no data here.")
+
+
 def analyze_tab():
+    default = say("NVDA", DEMO_DEFAULT_SYMBOL)
     with st.form("analyze_form", border=False):
         c = st.columns([4, 1])
-        symbol = c[0].text_input("Ticker", value=store("analyze_symbol", "NVDA"), label_visibility="collapsed",
-                                 placeholder="Ticker, e.g. NVDA").strip().upper()
+        symbol = c[0].text_input("Ticker", value=store("analyze_symbol", default), label_visibility="collapsed",
+                                 placeholder=f"Ticker, e.g. {default}").strip().upper()
         go_ = c[1].form_submit_button("Analyze", width="stretch")
+    demo_ticker_hint()
     if go_ and symbol:
         with st.spinner(f"Analyzing {symbol}…"):
             try:
@@ -765,7 +828,9 @@ def analyze_tab():
 
     with st.container(border=True):
         st.markdown("### Log a decision")
-        st.caption("Records what you decided — never an order. Later, this shows the real price move since, good calls and bad calls alike.")
+        st.caption(say("Records what you decided — never an order. Later, this shows the real price move since, good calls and bad calls alike.",
+                       "Records what you decided — never an order. In the full app it later shows the real price move "
+                       "since; demo prices are fixed, so here it only shows the log working."))
         dc = st.columns([1, 1, 2, 1])
         action = dc[0].selectbox("Action", ["BUY", "HOLD", "SKIP", "TRIM"], key="dec_action")
         amount = dc[1].number_input("Amount ($)", min_value=0.0, value=0.0, step=5.0, key="dec_amount")
@@ -825,8 +890,10 @@ def analyze_tab():
 
 # ----------------------------------------------------------------------------- Scout
 def scout_tab():
-    st.caption("Scans the S&P 400/600 (small/mid-cap) universe for stocks well off their 52-week high with a setup that "
-               "suggests demand may be returning. The first run scans hundreds of symbols and takes a few minutes.")
+    st.caption(say("Scans the S&P 400/600 (small/mid-cap) universe for stocks well off their 52-week high with a setup that "
+                   "suggests demand may be returning. The first run scans hundreds of symbols and takes a few minutes.",
+                   "Scans a universe for stocks well off their 52-week high with a setup that suggests demand may be "
+                   "returning. In the demo the universe is 30 fictional small/mid-caps standing in for the S&P 400/600."))
     with st.form("scout_form", border=False):
         c = st.columns([1, 1, 1, 1])
         limit = c[0].number_input("Show top", min_value=3, max_value=30, value=10)
@@ -874,7 +941,8 @@ def scout_tab():
             if head[1].button("+ Watchlist", key=f"wl_{pick['symbol']}", width="stretch"):
                 try:
                     api_post("/watchlist", {"symbol": pick["symbol"]})
-                    st.toast(f"Added {pick['symbol']} to your watchlist — the monitor will track it too.")
+                    st.toast(f"Added {pick['symbol']} to your watchlist — "
+                             + say("the monitor will track it too.", "the Scan button will include it."))
                 except Exception as e:
                     st.error(explain_error(e))
             st.markdown("**Why it's flagged**")
@@ -894,6 +962,12 @@ def chat_tab():
         cs = api_get("/chat/status")
     except Exception as e:
         st.error(explain_error(e))
+        return
+    if DEMO or cs.get("disabled") == "demo":
+        html('<div class="empty"><b>Chat is turned off in this demo</b>' + ui.esc(cs.get("detail") or (
+             "Chat is turned off in this public demo, so no conversation is ever sent to a hosted language model."))
+             + " It can look up analysis, news, the portfolio and position sizes, and add watchlist items or alerts "
+               "when asked. It has no tool that places an order.</div>")
         return
     if not cs.get("configured"):
         html('<div class="empty"><b>Chat model not set up yet</b>Add a key to <code>.env</code> and restart: '
@@ -939,11 +1013,16 @@ def chat_tab():
 
 # ----------------------------------------------------------------------------- News
 def news_tab():
+    default = say("NVDA", DEMO_DEFAULT_SYMBOL)
     with st.form("news_form", border=False):
         c = st.columns([4, 1])
-        symbol = c[0].text_input("Ticker", value=store("news_symbol", "NVDA"), label_visibility="collapsed",
-                                 placeholder="Ticker, e.g. NVDA").strip().upper()
+        symbol = c[0].text_input("Ticker", value=store("news_symbol", default), label_visibility="collapsed",
+                                 placeholder=f"Ticker, e.g. {default}").strip().upper()
         go_ = c[1].form_submit_button("Scan the wire", width="stretch")
+    if DEMO:
+        note("caption", "Headlines in the demo are generated for fictional companies; there are no articles to open. "
+                        "Tone and coverage are scored by the same code the full app runs on real feeds.")
+    demo_ticker_hint()
     if go_ and symbol:
         with st.spinner("Pulling headlines…"):
             try:
@@ -1001,25 +1080,41 @@ THEME_FILE = os.path.join(cache_root(), "theme.txt")
 
 
 def load_saved_theme():
+    if is_demo_mode():
+        return None                                   # demo: the theme lives in the browser session and ?theme= only
     try:
-        with open(THEME_FILE) as f:
-            return f.read().strip()
-    except OSError:
+        return read_cache_text(Path(THEME_FILE)).strip()
+    except (OSError, UnicodeDecodeError):
         return None
 
 
 def save_theme(key):
+    """Remember the theme choice across restarts (full app only).
+
+    The demo keeps no state on disk: there the choice lives in the browser session (and the ?theme= URL
+    parameter), so nothing is written.  In the full app a storage failure (read-only or full disk, missing
+    permission) only loses a preference, so it is reported and the page keeps working.
+    """
+    if is_demo_mode():
+        return
     try:
-        os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
-        with open(THEME_FILE, "w") as f:
-            f.write(key)
-    except OSError:
-        pass
+        atomic_write_text(Path(THEME_FILE), key)
+    except OSError as exc:
+        print(f"[dashboard] theme choice not saved ({type(exc).__name__}: {exc.strerror or exc})", file=sys.stderr)
 
 
 def main():
-    global T
-    st.set_page_config(page_title="StockHelp//101", layout="wide", page_icon="🐧", initial_sidebar_state="expanded")
+    global T, DEMO
+    # "auto": expanded on desktop, collapsed on phones (where an open sidebar covers the page and its demo notice).
+    st.set_page_config(page_title=say("StockHelp//101", "StockHelp//101 · Demo"), layout="wide", page_icon="🐧",
+                       initial_sidebar_state="auto")
+    st.session_state["_run_cache"] = {}
+    mode = backend_mode()
+    if is_demo_mode() and mode == "live":
+        st.error("Configuration error: this dashboard runs in demo mode but its API serves live data. "
+                 "Refusing to show live data under demo labels. Start both with ./start_demo.sh.")
+        st.stop()
+    DEMO = is_demo_mode() or mode == "demo"
     # Choice order: the picker (session), then ?theme= in the URL, then the last saved choice, then the default.
     chosen = ui.resolve_theme(st.session_state.get("theme"), ui.resolve_theme(st.query_params.get("theme"), load_saved_theme()))
     T = ui.get_theme(chosen)
@@ -1030,8 +1125,11 @@ def main():
     sidebar()
     html(ui.brand(T))
     html('<p class="tagline">Financial signal · price setup · news trend · what it means for your portfolio.</p>')
+    if DEMO:
+        html(ui.demo_banner())
 
-    tab_overview, tab_plan, tab_analyze, tab_scout, tab_news, tab_chat = st.tabs(["Overview", "Plan", "Analyze", "Scout", "News", "Chat"])
+    tab_overview, tab_plan, tab_analyze, tab_scout, tab_news, tab_chat = st.tabs(
+        ["Overview", "Plan", "Analyze", "Scout", "News", say("Chat", "Chat (off)")])
     with tab_overview:
         overview_tab()
     with tab_plan:

@@ -34,14 +34,18 @@ class RobinhoodReader:
 
     def __init__(self, username: Optional[str] = None, password: Optional[str] = None,
                  interactive: bool = False, session_path: str = DEFAULT_SESSION_PATH):
-        self.username = username or os.getenv("ROBINHOOD_USERNAME")
-        self.password = password or os.getenv("ROBINHOOD_PASSWORD")
         self.session_path = session_path
         self.logged_in = False
 
         from src.demo_data import is_demo_mode
         if is_demo_mode():
-            return  # demo mode never touches Robinhood; the manual/demo portfolio is used instead
+            # Demo mode never touches Robinhood: no credentials are read, no cached session is opened,
+            # and no login is attempted.  The seeded demo portfolio is used instead.
+            self.username = self.password = None
+            return
+
+        self.username = username or os.getenv("ROBINHOOD_USERNAME")
+        self.password = password or os.getenv("ROBINHOOD_PASSWORD")
 
         if interactive and self.username and self.password:
             self.login(self.username, self.password)

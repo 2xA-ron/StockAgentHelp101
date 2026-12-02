@@ -16,7 +16,7 @@ from typing import List
 
 import requests
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_text, cache_file_exists, cache_root, read_cache_text
 
 CACHE_PATH = cache_root() / "universe.json"
 CACHE_TTL_SECONDS = 7 * 24 * 3600  # weekly refresh is plenty for index membership
@@ -48,9 +48,12 @@ def _fetch_table_symbols(url: str) -> List[str]:
 
 def get_small_mid_cap_universe(refresh: bool = False) -> List[str]:
     """Return the cached (or freshly fetched) list of S&P 400/600 tickers."""
-    if not refresh and CACHE_PATH.exists():
+    from src.demo_data import demo_universe, is_demo_mode
+    if is_demo_mode():
+        return demo_universe()          # fictional small/mid-cap universe; Wikipedia is never contacted
+    if not refresh and cache_file_exists(CACHE_PATH):
         try:
-            cached = json.loads(CACHE_PATH.read_text())
+            cached = json.loads(read_cache_text(CACHE_PATH))
             if time.time() - cached.get("fetched_at", 0) < CACHE_TTL_SECONDS:
                 return cached["symbols"]
         except Exception:
@@ -67,11 +70,10 @@ def get_small_mid_cap_universe(refresh: bool = False) -> List[str]:
     symbols = sorted({s.replace(".", "-") for s in symbols if s and s.isascii()})
 
     if symbols:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_PATH.write_text(json.dumps({"fetched_at": time.time(), "symbols": symbols}))
-    elif CACHE_PATH.exists():
+        atomic_write_text(CACHE_PATH, json.dumps({"fetched_at": time.time(), "symbols": symbols}))
+    elif cache_file_exists(CACHE_PATH):
         # Network/parse failure -- serve the stale cache rather than nothing.
-        return json.loads(CACHE_PATH.read_text())["symbols"]
+        return json.loads(read_cache_text(CACHE_PATH))["symbols"]
     else:
         # Nothing fetched and nothing cached.  An empty universe must not look like "scanned 0 symbols, found none".
         raise RuntimeError("could not load the S&P 400/600 constituent lists: " + "; ".join(errors))

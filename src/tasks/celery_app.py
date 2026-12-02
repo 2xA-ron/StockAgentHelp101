@@ -5,6 +5,12 @@ Celery app configuration.  Redis is used as broker and result backend.
 import os
 from celery import Celery  # type: ignore
 
+from src.demo_data import is_demo_mode
+
+if is_demo_mode():
+    # Background workers (and the Redis broker they need) are not part of the offline demo.
+    raise RuntimeError("Celery workers are disabled in demo mode: the demo runs no background jobs.")
+
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
 celery_app = Celery(

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_text, cache_file_exists, cache_root, read_cache_text
 
 DEFAULT_MANUAL_PATH = cache_root() / "manual_portfolio.json"
 
@@ -34,6 +34,9 @@ def total_equity(portfolio: Dict[str, Any]) -> float:
 
 
 def manual_path() -> Path:
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        return cache_root() / "manual_portfolio.json"     # never a real portfolio file
     return Path(os.getenv("MANUAL_PORTFOLIO_FILE", str(DEFAULT_MANUAL_PATH)))
 
 
@@ -50,16 +53,15 @@ def save_manual(cash: float, holdings: List[Dict[str, Any]], path: Optional[Path
         if h.get("symbol") and float(h.get("quantity") or 0) > 0
     ]
     data = {"cash": float(cash), "holdings": cleaned, "updated_at": datetime.now(timezone.utc).isoformat()}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    atomic_write_text(path, json.dumps(data, indent=2))
     return data
 
 
 def load_manual(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     path = path or manual_path()
-    if not path.exists():
+    if not cache_file_exists(path):
         return None
-    return json.loads(path.read_text())
+    return json.loads(read_cache_text(path))
 
 
 def _latest_price(symbol: str) -> Optional[float]:

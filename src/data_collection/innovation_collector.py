@@ -35,7 +35,7 @@ TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 CONCEPT_URL = "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik}/us-gaap/{concept}.json"
 OPENALEX = "https://api.openalex.org"
 
-from src.demo_data import cache_root
+from src.demo_data import atomic_write_text, cache_file_mtime, cache_root, read_cache_text
 
 _CACHE_DIR = cache_root()
 _TICKERS_TTL = 7 * 24 * 3600
@@ -49,7 +49,7 @@ _DISK_TTL = 7 * 24 * 3600
 
 def _disk_read() -> Dict[str, Any]:
     try:
-        return json.loads(_DISK_CACHE.read_text())
+        return json.loads(read_cache_text(_DISK_CACHE))
     except (OSError, ValueError):
         return {}
 
@@ -58,10 +58,7 @@ def _disk_write(symbol: str, result: Dict[str, Any]) -> None:
     try:
         data = {k: v for k, v in _disk_read().items() if time.time() - v.get("t", 0) < _DISK_TTL}
         data[symbol] = {"t": time.time(), "result": result}
-        _DISK_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _DISK_CACHE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(_DISK_CACHE)
+        atomic_write_text(_DISK_CACHE, json.dumps(data))
     except (OSError, TypeError, ValueError):
         pass                                              # a cache write must never break an analysis
 
@@ -170,15 +167,15 @@ class InnovationCollector:
     def _cik(self, symbol: str) -> Optional[str]:
         path = _CACHE_DIR / "company_tickers.json"
         data = None
-        if path.exists() and time.time() - path.stat().st_mtime < _TICKERS_TTL:
+        mtime = cache_file_mtime(path)
+        if mtime is not None and time.time() - mtime < _TICKERS_TTL:
             try:
-                data = json.loads(path.read_text())
+                data = json.loads(read_cache_text(path))
             except ValueError:
                 data = None
         if data is None:
             data = self._http_get(TICKERS_URL)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data))
+            atomic_write_text(path, json.dumps(data))
         want = symbol.upper().replace(".", "-")
         for row in data.values():
             if row.get("ticker", "").upper() == want:

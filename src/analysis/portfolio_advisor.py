@@ -46,8 +46,8 @@ class PortfolioAdvisor:
         existing_value = _to_float(existing.get("equity")) if existing else 0.0
 
         max_position_dollars = portfolio_value * (self.risk_manager.max_position_pct / 100)
-        target_dollars = self.risk_manager.position_size(portfolio_value, score_pct)
-        room_left = max(0.0, max_position_dollars - existing_value)
+        target_dollars = min(max_position_dollars, self.risk_manager.position_size(portfolio_value, score_pct))
+        room_left = max(0.0, target_dollars - existing_value)
         spendable = self.risk_manager.spendable_cash(buying_power, portfolio_value)
         buy_dollars = min(target_dollars, room_left, spendable)
 
@@ -58,14 +58,24 @@ class PortfolioAdvisor:
 
         notes = []
         if shares == 0:
+            cap_pct = f"{self.risk_manager.max_position_pct:g}%"
             if buying_power < price:
                 notes.append("Not enough buying power for even 1 share.")
             elif spendable < price and spendable < min(target_dollars, room_left):
                 notes.append(
                     f"Your {self.risk_manager.min_cash_pct}% cash reserve leaves too little to buy 1 share."
                 )
-            elif existing_value >= max_position_dollars:
-                notes.append(f"Already at/above the {self.risk_manager.max_position_pct}% max position size for {symbol}.")
+            elif existing_value > 0 and existing_value >= max_position_dollars:
+                notes.append(f"Already at/above the {cap_pct} max position size (hard cap "
+                             f"${max_position_dollars:,.2f}) for {symbol}; no room to add.")
+            elif target_dollars <= 0:
+                notes.append("Opportunity score too low to warrant a position at current risk settings.")
+            elif existing_value > 0 and existing_value >= target_dollars:
+                notes.append(f"Already at/above the conviction-based target for {symbol} "
+                             f"(${target_dollars:,.2f}: the {cap_pct} cap scaled by the setup score); no room to add.")
+            elif room_left > 0:
+                notes.append(f"Room left under the conviction-based target (${room_left:,.2f}) is less than the "
+                             f"price of one whole share (${price:,.2f}).")
             else:
                 notes.append("Opportunity score too low to warrant a position at current risk settings.")
         if existing_value > 0:

@@ -6,8 +6,9 @@ Run with:
 """
 
 import os
+import threading
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, Dict, List
+from typing import Annotated, Any, Dict, List, Optional
 from fastapi import FastAPI, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -18,16 +19,60 @@ from backend.schemas import (
 )
 from src import StockAnalyzer, portfolio_source
 from src.analysis.portfolio_advisor import PortfolioAdvisor
+from src.demo_data import is_demo_mode
 from src.results import Verdict
-from src.db.database import init_db
+from src.db.database import SessionLocal, init_db
 from src.db.models import AnalysisRecord, AlertRecord
+
+_demo_state_summary: Optional[Dict[str, Any]] = None
+_demo_seed_lock = threading.Lock()
+
+
+def seed_demo_state() -> Dict[str, Any]:
+    """Demo mode: build the deterministic starting state in this (API) process.  Idempotent.
+
+    The API is the only owner of demo state: the fictional portfolio, the underdog shortlist and one
+    startup scan, all produced by the same code the endpoints use, held in memory (the database too).
+    Nothing is written to disk, so restarting the API recreates exactly this state.
+    """
+    global _demo_state_summary
+    if not is_demo_mode():
+        raise RuntimeError("seed_demo_state() runs in demo mode only")
+    with _demo_seed_lock:
+        if _demo_state_summary is not None:
+            return _demo_state_summary
+        from src import demo_data, wide_scan
+        init_db()
+        demo = demo_data.demo_portfolio()
+        saved = portfolio_source.save_manual(cash=demo["cash"], holdings=demo["holdings"])
+        config = StockAnalyzer().config
+        shortlist = wide_scan.run_wide_scan({**wide_scan.DEFAULTS, **(config.get("wide_scan") or {})})
+        db = SessionLocal()
+        try:
+            scan = monitor_scan(db)       # one scan through the endpoint's own code, so the signal feed is not empty
+        finally:
+            db.close()
+        _demo_state_summary = {
+            "holdings": len(saved["holdings"]), "cash": saved["cash"],
+            "shortlist": len(shortlist["candidates"]), "universe": shortlist["universe_size"],
+            "scanned": scan["scanned"], "alerts": len(scan["new_alerts"]),
+        }
+        print("[demo] state ready: {holdings} holdings, ${cash:.2f} cash, shortlist {shortlist} of {universe}, "
+              "startup scan of {scanned} symbols with {alerts} alert(s)".format(**_demo_state_summary), flush=True)
+        return _demo_state_summary
+
 
 @asynccontextmanager
 async def lifespan(_app):
-    try:
-        init_db()          # idempotent: creates any tables added since the database was first set up
-    except Exception as exc:
-        print(f"[api] could not initialise the database: {exc}", flush=True)
+    if is_demo_mode():
+        # Demo: everything is built before the API serves its first request.  A failure propagates, so uvicorn
+        # aborts startup and /health never answers; the demo is never reported ready with partial state.
+        seed_demo_state()
+    else:
+        try:
+            init_db()          # idempotent: creates any tables added since the database was first set up
+        except Exception as exc:
+            print(f"[api] could not initialise the database: {exc}", flush=True)
     yield
 
 
@@ -40,7 +85,9 @@ AuthDep = Depends(require_api_key)
 
 @app.get("/health")
 def health() -> Dict[str, str]:
-    return {"status": "ok"}
+    from src.demo_data import is_demo_mode
+    # "mode" lets the dashboard refuse to show demo branding over a live backend (and vice versa).
+    return {"status": "ok", "mode": "demo" if is_demo_mode() else "live"}
 
 
 @app.post(
@@ -462,6 +509,10 @@ def portfolio_suggest(symbol: str):
 @app.get("/chat/status", dependencies=[AuthDep])
 def chat_status():
     from src import chat_agent
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        return {"configured": False, "disabled": "demo", "detail": chat_agent.DEMO_DISABLED_MESSAGE,
+                "model": None, "base_url": None}
     cfg = chat_agent.settings()
     return {"configured": chat_agent.is_configured(), "model": cfg["model"], "base_url": cfg["base_url"]}
 
@@ -470,6 +521,9 @@ def chat_status():
 def chat(body: ChatRequest):
     """Chat with the research assistant. It answers by calling this app's own tools; it cannot place orders."""
     from src import chat_agent
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=chat_agent.DEMO_DISABLED_MESSAGE)
     if not chat_agent.is_configured():
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="Chat model not configured: set HF_TOKEN (or CHAT_API_KEY / CHAT_BASE_URL) in .env")

@@ -75,12 +75,19 @@ def review_position(symbol: str, portfolio: Dict[str, Any], opportunity: Dict[st
     if news.get("status") == "ok" and recent < cfg["add_min_news_sentiment"]:
         reasons.append(f"recent news tone is negative ({recent:+.2f})")
     if suggestion.get("status") == "ok" and suggestion["suggested_shares"] == 0:
-        # Only the cash-side notes; the cap and setup reasons are already stated above.
-        reasons.extend(n for n in suggestion.get("notes") or [] if "buying power" in n or "reserve" in n)
+        # The sizing constraint that stopped an add: cash, the conviction target, or a whole share not fitting.
+        # The cap note is used only when the over-cap reason above was not already given; the setup reason
+        # ("Opportunity score too low") is already stated above.
+        over_cap = weight is not None and weight > risk.max_position_pct
+        for n in suggestion.get("notes") or []:
+            if any(s in n for s in ("buying power", "reserve", "conviction-based target")) or (
+                    "max position size" in n and not over_cap):
+                reasons.append(n)
 
     shares = suggestion.get("suggested_shares", 0) if suggestion.get("status") == "ok" else 0
     if not reasons and shares > 0:
-        reasons = [f"setup score {score:.0f}", f"news tone {recent:+.2f}", f"room under your {risk.max_position_pct:.0f}% cap and cash above your reserve"]
+        reasons = [f"setup score {score:.0f}", f"news tone {recent:+.2f}",
+                   f"room under your {risk.max_position_pct:.0f}% cap and conviction target, and cash above your reserve"]
         return PositionReview(action="ADD", reasons=reasons, add_shares=shares,
                               add_dollars=suggestion["suggested_dollars"], **base)
     return PositionReview(action="HOLD", reasons=reasons or ["no reason to add or change"], **base)

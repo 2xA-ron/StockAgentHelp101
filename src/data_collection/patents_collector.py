@@ -30,6 +30,9 @@ class PatentsCollector:
 
     def get_company_patents(self, company: str, per_page: int = 50) -> Dict[str, Any]:
         """Return patent stats for an assignee (company), including Linux-related counts."""
+        from src.demo_data import is_demo_mode, patent_filings
+        if is_demo_mode():
+            return patent_filings(company)
         result: Dict[str, Any] = {
             "source": "patentsview_api",
             "status": "unavailable",

@@ -60,10 +60,7 @@ def main():
 
 def _run_screen():
     analyzer = StockAnalyzer()
-    import yaml
-    with open("config.yaml", "r") as f:
-        config = yaml.safe_load(f)
-    watchlist = config.get("watchlist", [])
+    watchlist = analyzer.config.get("watchlist", [])      # config.yaml (plus the demo overlay in demo mode)
     print(f"\nScreening {len(watchlist)} symbols...\n")
     results = []
     for symbol in watchlist:
@@ -87,11 +84,11 @@ def _run_backtest(symbol: str):
 
 def _run_train():
     """Train and validate the return model (downloads ~600 stocks; takes a couple of minutes)."""
-    import yaml
     from src.analysis import return_model
-    with open("config.yaml", "r") as f:
-        config = yaml.safe_load(f) or {}
-    print("\nTraining the return model on 5 years of small/mid-cap prices, then testing it out of sample...\n")
+    config = StockAnalyzer._load_config("config.yaml")
+    ml_cfg = {**return_model.DEFAULTS, **(config.get("ml") or {})}
+    print(f"\nTraining the return model on {ml_cfg['period']} of small/mid-cap prices "
+          f"({ml_cfg['sample_size']} stocks), then testing it out of sample...\n")
     report = return_model.run_training(config.get("ml") or {})
     print(json.dumps({k: report.get(k) for k in ("status", "verdict", "target", "stocks", "test_start", "test_end",
                                                   "evaluation", "confirmation", "drivers", "limitations")}, indent=2, default=str))

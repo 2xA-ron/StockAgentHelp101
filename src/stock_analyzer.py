@@ -464,11 +464,12 @@ class StockAnalyzer:
     @staticmethod
     def _load_config(path: str) -> Dict[str, Any]:
         import yaml  # type: ignore
+        from src.demo_data import apply_demo_config
         try:
             with open(path, "r") as f:
-                return yaml.safe_load(f) or {}
+                return apply_demo_config(yaml.safe_load(f) or {})
         except FileNotFoundError:
-            return {}
+            return apply_demo_config({})
 
 
 if __name__ == "__main__":

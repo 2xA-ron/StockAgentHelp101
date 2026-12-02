@@ -89,6 +89,9 @@ def _fetch(analyzer, symbol: str):
 
 def ntfy_notifier(alert: Dict[str, Any]) -> None:
     """Optional push notification; only active if NTFY_URL is set (e.g. http://localhost:8091/mytopic)."""
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        return                      # the demo never sends push notifications
     url = os.getenv("NTFY_URL")
     if not url:
         return
@@ -320,6 +323,10 @@ def refresh_model_if_stale(config: Dict[str, Any]) -> None:
 
 def run_forever() -> None:
     import yaml
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        raise SystemExit("[monitor] background monitoring is not part of the demo: alerts come only from the scan "
+                         "run at startup or from the dashboard's Scan button.")
     from src.db.database import SessionLocal, init_db
 
     init_db()

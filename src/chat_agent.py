@@ -101,7 +101,15 @@ def timeout_seconds() -> int:
     return 900 if any(h in settings()["base_url"] for h in ("localhost", "127.0.0.1")) else 90
 
 
+DEMO_DISABLED_MESSAGE = ("Chat is turned off in this public demo, so no conversation is ever sent to a hosted "
+                         "language model. In the full app the assistant answers only by calling the same "
+                         "analysis tools you see on the other tabs.")
+
+
 def is_configured() -> bool:
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        return False                       # hosted LLM functionality stays off in the demo, whatever is set
     s = settings()
     return bool(s["api_key"]) or "localhost" in s["base_url"] or "127.0.0.1" in s["base_url"]
 
@@ -421,6 +429,9 @@ class ChatError(Exception):
 
 
 def _post(messages: List[Dict[str, Any]], cfg: Dict[str, Optional[str]], timeout: Optional[int] = None) -> Dict[str, Any]:
+    from src.demo_data import is_demo_mode
+    if is_demo_mode():
+        raise ChatError(DEMO_DISABLED_MESSAGE)
     timeout = timeout or timeout_seconds()
     headers = {"Content-Type": "application/json"}
     if cfg["api_key"]:

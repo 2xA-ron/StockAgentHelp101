@@ -436,7 +436,27 @@ hr { border-color:var(--line) !important; }
 section[data-testid="stSidebar"] { background:var(--surface2); border-right:1px solid var(--line); }
 section[data-testid="stSidebar"] .brand h1 { font-size:1.15rem !important; }
 [data-testid="stSidebarCollapseButton"] * , [data-testid="stExpandSidebarButton"] * { color:var(--muted) !important; }
+
+/* demo mode: a persistent, unmistakable "synthetic data" notice (theme tokens only, so it reads in every theme) */
+.demo-banner { display:flex; align-items:center; gap:.4rem .9rem; flex-wrap:wrap; margin:.35rem 0 .9rem; padding:.6rem .95rem;
+  border:1px solid var(--warn); border-left:5px solid var(--warn); border-radius:var(--radius);
+  background:color-mix(in srgb, var(--warn) 9%, var(--surface)); box-shadow:var(--shadow); }
+.demo-banner .badge { color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); font-weight:700; }
+.demo-banner span.demo-text { flex:1 1 18rem; color:var(--text); font-size:.93rem; line-height:1.45; }
+.demo-banner span.demo-text b { color:var(--text); }
+.demo-tag { display:inline-block; margin:.1rem 0 .4rem; }
 """
+
+
+DEMO_NOTICE = ("Everything here is fictional and generated offline: companies, tickers, prices, filings, headlines "
+               "and the portfolio. No market data, no brokerage account, no live services. Not investment advice.")
+
+
+def demo_banner() -> str:
+    """The demo-mode notice shown at the top of every page."""
+    return (f'<div class="demo-banner" role="note" aria-label="Demonstration with synthetic data">'
+            f'<span class="badge">Demo · synthetic data</span><span class="demo-text"><b>Portfolio demo.</b> '
+            f'{esc(DEMO_NOTICE)}</span></div>')
 
 
 def css(key: Optional[str] = None) -> str:

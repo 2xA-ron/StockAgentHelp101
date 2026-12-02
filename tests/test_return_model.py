@@ -123,6 +123,26 @@ def test_predict_is_none_without_a_model_or_enough_history(tmp_path):
     assert rm.predict_summary(close, volume, tmp_path / "m.joblib", tmp_path / "m.json") is None
 
 
+def test_training_persists_model_to_cache(tmp_path, monkeypatch):
+    import joblib
+    import json
+
+    model = {"weights": [1.0, 2.0]}
+    meta = {"status": "trained", "generated_at": "2025-01-01T00:00:00+00:00"}
+    model_path = tmp_path / "return_model.joblib"
+    meta_path = tmp_path / "return_model.json"
+    monkeypatch.setattr(rm, "MODEL_DIR", tmp_path)
+    monkeypatch.setattr(rm, "MODEL_PATH", model_path)
+    monkeypatch.setattr(rm, "META_PATH", meta_path)
+    monkeypatch.setattr(rm, "train", lambda *_args: (model, dict(meta)))
+
+    result = rm.run_training({"sample_size": 1}, universe=["AAA", "BBB"], downloader=lambda *_args: {})
+
+    assert result["status"] == "trained"
+    assert joblib.load(model_path) == model
+    assert json.loads(meta_path.read_text())["status"] == "trained"
+
+
 def test_round_trip_prediction_and_percentile(tmp_path, monkeypatch):
     import joblib, json
     model, meta = rm.train(world(signal=0.6, seed=1), {"test_months": 24, "step": 5}, world(signal=0.6, seed=2))
