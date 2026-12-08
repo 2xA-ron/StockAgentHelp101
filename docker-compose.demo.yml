@@ -1,0 +1,74 @@
+# Local deployment of the READ-ONLY PUBLIC DEMO with OS-enforced restrictions (Docker Compose v2).  For Podman, use
+# the equivalent `podman run` flags in README.md: Podman's read-only mode adds writable /tmp and /var/tmp unless
+# --read-only-tmpfs=false is given, and `podman compose` was not verified.  The full application keeps
+# docker-compose.yml; this file runs the demo only.
+#
+#   docker compose -f docker-compose.demo.yml up --build -d      then open http://127.0.0.1:8521
+#   docker compose -f docker-compose.demo.yml down
+#
+# Topology
+#   browser -> 127.0.0.1:8521 -> edge (socat TCP relay) -> demo:8501 (Streamlit) -> 127.0.0.1:8011 (API, in-container)
+#
+# * The demo container is attached ONLY to an `internal` network: it has no route to the internet and no
+#   external DNS, so outbound connections fail at the network layer whatever the application does (the in-app
+#   guard in src/demo_data.py is a second, weaker layer).  It publishes no port.
+# * The edge container is the only published port, and it is a plain TCP relay to the dashboard (WebSockets
+#   included).  The API is never reachable from outside: it listens on the demo container's loopback.
+# * Both containers: read-only root filesystem, no Linux capabilities, no privilege escalation, non-root,
+#   CPU/memory/process limits, no volumes and no host directories.  The demo needs no writable path at all.
+name: stockhelpagent-demo
+
+services:
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile.demo
+      target: runtime
+    image: stockhelpagent-demo:local
+    environment:
+      DEMO_PUBLIC: "true"
+    networks: [demo-internal]
+    read_only: true
+    ipc: none                               # no /dev/shm at all: the one tmpfs Docker otherwise leaves writable
+    user: "10001:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    healthcheck:                            # as in the image, but probed every 2 s while starting up
+      test: ["CMD", "/app/start_demo.sh", "--healthcheck"]
+      interval: 30s
+      timeout: 8s
+      start_period: 180s
+      start_interval: 2s
+      retries: 3
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
+    ulimits:
+      nofile: {soft: 4096, hard: 4096}
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  edge:
+    image: alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe   # socat 1.8.1.3
+    command: ["-d", "TCP-LISTEN:8501,fork,reuseaddr,max-children=200", "TCP:demo:8501"]
+    networks: [demo-internal, demo-public]
+    ports: ["127.0.0.1:8521:8501"]          # local verification (8521: clear of the full app 8501 and local demo 8511)
+    depends_on:
+      demo: {condition: service_healthy}
+    read_only: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.25
+    mem_limit: 64m
+    memswap_limit: 64m
+    pids_limit: 256
+    stop_grace_period: 5s
+    restart: unless-stopped
+
+networks:
+  demo-internal:
+    internal: true
+  demo-public: {}

@@ -19,6 +19,11 @@ Open <http://localhost:8511> in a clean browser window (no bookmarks bar, 1280x8
 Pick the "Washi" (light) or "Sumi" (dark) theme, whichever reads better on camera. The choice lasts for
 the browser session (it is also kept in the page's `?theme=` URL parameter).
 
+The script below uses the interactive local demo. The hosted public demo (`docker compose -f
+docker-compose.demo.yml up`, see the README) is read-only: everything below works there except the steps that
+change the shared state (Scan, Snooze, Rebuild now, logging a decision, the watchlist, alert rules and editing
+holdings), which are shown disabled with an explanation.
+
 ## Shot list
 
 1. **Cold open: Overview tab (15s)**

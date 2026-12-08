@@ -41,6 +41,43 @@ scan, and the database of alerts, decisions and watchlist) lives in the API proc
 that state from the same deterministic fixtures every time it starts, so restarting the demo resets it (see
 [Demo isolation](#demo-isolation)).
 
+### The read-only public demo (container)
+
+For hosting, the demo also runs as a container in a **read-only public mode** (`DEMO_PUBLIC=true`): visitors can
+explore the portfolio review, build plans (including a what-if deposit), analyze, scout, chart and read news,
+but nothing they do changes what other visitors see. Saving holdings, scanning, logging decisions, the watchlist,
+alert rules and snoozing are refused by the API and shown as disabled, with an explanation, in the dashboard.
+
+```bash
+docker compose -f docker-compose.demo.yml up --build -d     # then open http://127.0.0.1:8521
+docker compose -f docker-compose.demo.yml down
+```
+
+[`docker-compose.demo.yml`](docker-compose.demo.yml) runs the image built by [`Dockerfile.demo`](Dockerfile.demo)
+with the restrictions described under [Container isolation](#container-isolation): read-only root filesystem, no
+Linux capabilities, a non-root user, CPU, memory and process limits, and no outbound network. Only the dashboard
+is reachable, through a small TCP relay; the API listens on the container's loopback. The image installs only
+[`requirements-demo.txt`](requirements-demo.txt) (pinned and hash-checked), not the full project's dependencies.
+
+With Podman, use the same image and the equivalent flags. Podman's `--read-only` adds writable `/tmp` and
+`/var/tmp` mounts unless told otherwise:
+
+```bash
+podman build --format docker -f Dockerfile.demo -t stockhelpagent-demo .
+podman network create --internal demo-internal && podman network create demo-public
+podman run -d --name demo --network demo-internal --network-alias demo --read-only --read-only-tmpfs=false \
+  --ipc none --user 10001:65534 --cap-drop all --security-opt no-new-privileges --init \
+  --cpus 1 --memory 1g --pids-limit 256 stockhelpagent-demo
+podman run -d --name edge --network demo-internal --network demo-public -p 127.0.0.1:8521:8501 --read-only \
+  --read-only-tmpfs=false --user 65534:65534 --cap-drop all --security-opt no-new-privileges --cpus 0.25 --memory 64m \
+  docker.io/alpine/socat@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe \
+  TCP-LISTEN:8501,fork,reuseaddr,max-children=200 TCP:demo:8501
+```
+
+(The relay is pinned by digest because the image's version tags are rebuilt and moved.)
+
+To try the read-only mode without containers: `DEMO_PUBLIC=true ./start_demo.sh`.
+
 ## Project Structure
 
 ```text
@@ -66,9 +103,15 @@ StockHelpAgent101/
 ├── main.py                 # CLI entry point
 ├── tests/
 ├── config.yaml
-├── docker-compose.yml
-├── Dockerfile
-├── requirements.txt
+├── start_demo.sh           # the demo launcher (local, or --foreground inside the container)
+├── Dockerfile.demo         # the demo image (runtime, plus a test stage)
+├── docker-compose.demo.yml # the read-only public demo with its container restrictions
+├── requirements-demo.txt   # the demo's runtime dependencies, pinned and hash-checked
+├── requirements-demo-test.txt   # test-only dependencies of the demo's test image, hash-checked
+├── .github/workflows/tests.yml   # CI: full test suite online and offline, and the deployed image's checks
+├── docker-compose.yml      # the full application (not the demo)
+├── Dockerfile              # the full application (not the demo)
+├── requirements.txt        # the full application
 └── .env.example
 ```
 
@@ -182,6 +225,15 @@ What the demo enforces, and where those protections stop:
 - **One owner of the state.** The API (one process, one worker) builds the demo state before it reports healthy
   on `/health`. If any step fails, it does not start. Its in-memory database has a single connection that
   requests take turns using, so overlapping requests never share or undo each other's transactions.
+- **Read-only public mode** (`DEMO_PUBLIC=true`, only together with `DEMO_MODE`; the app refuses it otherwise).
+  Two independent locks. First, the API serves only an explicit list of routes (reads and calculations), matched
+  with the same router that dispatches requests, and refuses everything else with 403 before any handler runs;
+  odd spellings of a path, other HTTP methods and method-override headers do not get past it. Second, once the
+  starting state is built, the state itself refuses changes: the in-memory store raises on any write, and SQLite
+  runs with `query_only`, so even code that bypassed the API could not change shared state. An analysis is
+  returned but not recorded. Inputs are bounded (fictional symbols only, bounded lists, limits, periods and
+  amounts, small request bodies), and CPU-heavy calculations are limited to two at a time with a short, bounded
+  queue; past that the API answers 503 with `Retry-After` instead of piling up work.
 - **Loopback-only API.** In demo mode `API_URL` must be a well-formed `http(s)` URL whose host is a loopback
   address. Anything else stops the dashboard before it sends a request, including scheme-less, credential-bearing
   and malformed values.
@@ -207,23 +259,73 @@ that the demo makes no outbound connections, not proof of zero network egress.
 The no-files property is checked the same way. The demo tests record every file the app opens for writing, and
 every database SQLite is asked to open. During development the demo was also run with every mounted filesystem
 remounted read-only, except a scratch folder for the launcher's own log files. That shows the demo needs no
-writable storage. It is not a sandbox the demo enforces on itself.
+writable storage. It is not a sandbox the demo enforces on itself; the container below is.
 
-## Known limitations and planned work
+The whole suite also runs inside the demo's test image with no network interface at all:
 
-- **Not isolated at the OS level.** `start_demo.sh` runs on the host network; only the in-process guard above
-  applies. Planned before any public hosting: run in a container or namespace with egress blocked, DNS included.
-- **Shared state between visitors.** Edits made in the dashboard (portfolio, watchlist, decisions, alerts) are
-  shared by everyone using the same running demo until it restarts. Requests take turns on the in-memory
-  database, so a slow request (the Scan button) briefly holds up others. Planned before public hosting:
-  per-visitor or read-only state.
+```bash
+docker build -f Dockerfile.demo --target test -t stockhelpagent-demo:test . && docker run --rm --network none stockhelpagent-demo:test
+```
+
+### Container isolation
+
+`docker-compose.demo.yml` turns the guarantees above into ones the operating system enforces:
+
+- **No outbound network, DNS included.** The demo container is attached only to an `internal` network: it has no
+  route off that network, so every outbound connection fails with "network unreachable", and Docker's resolver
+  answers only the names of the containers themselves. (Checked with raw sockets, without the app's code, and by
+  capturing DNS traffic on the host while the container looked up unique names: none of them left the host.)
+- **Only the dashboard is reachable.** The one published port belongs to a small relay container (socat) that
+  forwards TCP to the dashboard. The API listens on the demo container's loopback, so neither the host nor other
+  containers can reach it.
+- **Nothing writable.** Read-only root filesystem, no volumes, no host directories, and no `/dev/shm` (`ipc:
+  none`). The demo runs as an unprivileged user (uid 10001) with no Linux capabilities and no privilege
+  escalation. Logs go to stdout.
+- **Bounded resources.** 1 CPU, 1 GB of memory and 256 processes for the demo (64 MB for the relay).
+  `start_demo.sh --foreground` starts the API, waits until it is ready, then starts the dashboard; if either
+  process exits, the other is stopped and the container exits, so the restart policy brings back a complete demo.
+  SIGTERM stops both cleanly.
+
+### Operational notes (learned while verifying the container)
+
+- **Readiness and health checks must not start an interpreter.** Under a 1-CPU limit, a readiness loop that
+  launched Python every half second competed with the startup it was waiting for. The demo then took 51–66
+  seconds to come up instead of 28–30. `start_demo.sh` checks readiness and health in bash (`/dev/tcp`), so no
+  process is started per check; keep it that way if you change the checks.
+- **"Read-only" is not the same in every runtime.** Podman's `--read-only` still mounts writable `/tmp` and
+  `/var/tmp` unless `--read-only-tmpfs=false` is given. Docker's `read_only` still leaves `/dev/shm` writable
+  unless the container has `ipc: none`. Check what is actually writable in the running container (try writing as
+  its user) rather than trusting the flag; both cases above were found that way.
+- **The local venv and the container run different event loops.** With `uvicorn[standard]` installed locally,
+  uvicorn uses uvloop, which sends a response's bytes only when the request's task yields, so code in a
+  middleware's `finally` has already run by the time the client sees the response. The container's hash-locked
+  dependencies do not include uvloop, so uvicorn uses the standard asyncio loop, where the bytes leave at once and
+  the client can see a response just before that `finally` runs. A test that read the concurrency gate's slot
+  counters immediately after a response therefore passed locally and failed intermittently in the container. It
+  now waits, with a bound, for each release to happen. To check ordering-sensitive tests locally, start uvicorn
+  with `loop="asyncio"`.
+- **One load test has a CPU-sensitive bound.** In
+  `test_excessive_requests_are_rejected_quickly_and_the_demo_recovers`, the `burst_seconds < 8` assertion includes
+  the two admitted requests: each one is held for 3 seconds plus about 3 seconds of computation, which gives about
+  6 seconds when the suite runs alone. With four copies of the test running at once on 8 cores, it took 8.3–11.5
+  seconds and the assertion failed. It is kept unchanged for now; on a slow or busy CI runner, a failure of this
+  assertion alone points to CPU contention, not to a regression in the request limits.
+
+## Known limitations
+
+- **The local demo is not OS-isolated.** `./start_demo.sh` without a container runs on the host network with only
+  the in-process guard. Use the container for anything exposed to other people.
+- **Shared state in the local demo.** Edits made in the interactive (local) demo are shared by everyone using that
+  running demo until it restarts. The public demo avoids this by being read-only; it does not give each visitor
+  their own editable copy.
+- **The relay has normal network access.** It only forwards connections to the dashboard, but unlike the demo
+  container it sits on a regular network, so it is not itself egress-restricted.
+- **Capacity.** Measured under the 1-CPU limit: one visitor sees a populated overview in about 3 seconds; five
+  arriving at the same moment are all served within about 20 seconds; beyond about eight simultaneous arrivals
+  the extra visitors see "The public demo is busy right now" and can retry. The first Scout after a start takes
+  about 16 seconds (it is then reused), and a start takes about 30 seconds while the demo state is built.
 - **Library side effects outside the app.** The "no files" guarantee covers the app's own persistence and the
   library behaviour listed above. Python, Streamlit and other libraries may still read their own configuration
-  from the home directory, and `start_demo.sh` writes its process IDs and logs to `.run_demo/`.
-- **Dependencies.** `requirements.txt` installs the full project, including test tools and clients the demo never
-  uses. Planned before public hosting: separate runtime, demo and development requirements, and a slimmer image.
-- **Network-dependent test.** `tests/test_general_scoring.py::test_analyze_never_touches_the_linux_collectors_when_lens_is_off`
-  fails without network access because it doesn't stub the price-history download. This predates the demo work
-  and will be fixed together with the offline test setup.
+  from the home directory, and `start_demo.sh` (local mode) writes its process IDs and logs to `.run_demo/`.
 - **Conservative rounding.** Whole-share suggestions round down. When the room left is an exact multiple of the
   price, floating-point arithmetic can occasionally suggest one share fewer, never more.

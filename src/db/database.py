@@ -75,6 +75,21 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
 
+def make_demo_database_read_only() -> None:
+    """Public demo: SQLite itself refuses every change from now on (PRAGMA query_only).
+
+    The demo has exactly one database connection (see above), so setting the pragma on it covers every session,
+    including any code path that bypasses the API's request checks.  It cannot be undone through the API: no
+    endpoint runs PRAGMA statements.  Returns only once SQLite reports the mode as on."""
+    from src.demo_data import is_public_mode
+    if not is_public_mode():
+        raise RuntimeError("make_demo_database_read_only() is for the read-only public demo only")
+    conn = _demo_database_connection()
+    conn.execute("PRAGMA query_only = ON")
+    if conn.execute("PRAGMA query_only").fetchone()[0] != 1:
+        raise RuntimeError("SQLite did not enable query_only for the public demo database")
+
+
 def get_db():
     db = SessionLocal()
     try:

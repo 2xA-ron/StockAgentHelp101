@@ -309,7 +309,7 @@ def test_network_guard_blocks_external_hosts_and_allows_loopback(probe):
 def test_every_endpoint_succeeds_offline(probe):
     failing = {k: v for k, v in probe["status"].items() if v != 200 and k != "POST /chat"}
     assert failing == {}
-    assert probe["health"] == {"status": "ok", "mode": "demo"}
+    assert probe["health"] == {"status": "ok", "mode": "demo", "public": False}
     assert probe["unauthenticated_status"] == 401         # the API key gate is unchanged in demo mode
 
 
@@ -812,7 +812,7 @@ def _startup(tmp_path: Path, **extra: str) -> tuple:
 
 def test_api_reports_healthy_only_after_the_demo_state_is_complete(tmp_path):
     report, _ = _startup(tmp_path)
-    assert report["server_started"] and report["health"] == {"status": "ok", "mode": "demo"}
+    assert report["server_started"] and report["health"] == {"status": "ok", "mode": "demo", "public": False}
     assert report["alerts"] >= 1 and report["holdings"] == sorted(demo_data.DEMO_HOLDINGS) and report["shortlist"] > 0
     assert report["seed_again_is_same"] and report["alerts_after_seeding_again"] == report["alerts"]   # idempotent
 
@@ -984,3 +984,403 @@ def test_demo_theme_is_session_only_and_never_touches_a_file(dashboard, tmp_path
 
     assert dashboard.load_saved_theme() is None                    # the choice lives in the session and ?theme=
     assert planted.read_text() == "arcade" and sorted(os.listdir(tmp_path)) == ["theme.txt"]
+
+
+# ----------------------------------------------------------------------------- read-only public mode (DEMO_PUBLIC)
+#
+# DEMO_PUBLIC=true is the variant for public hosting: visitors explore and calculate, nothing they do changes the
+# state other visitors see.  One script runs in both modes: in public mode it inventories every route, tries
+# alternate spellings, bypasses the request gate to prove the state itself refuses changes, and compares the whole
+# state (in-memory store and database dump) before and after; in local mode it shows nothing changed for the
+# interactive demo.  Both runs report the same calculations, which must be identical.
+
+PUBLIC_WORKLOAD = AUDIT + r'''
+import json, os, sys
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+import backend.main as api
+from backend.schemas import DecisionCreate
+from src import demo_data, portfolio_source, signal_cache
+from src.db.database import SessionLocal, _demo_database_connection
+from src.db.models import DecisionRecord
+
+PUBLIC = demo_data.is_public_mode()
+H = {"X-API-Key": os.environ["API_KEY"]}
+PATH_SAMPLES = {"symbol": "CRVN", "rule_id": "1"}
+BODIES = {"/analyze": {"symbol": "CRVN"}, "/portfolio/manual": {"cash": 1.0, "holdings": []},
+          "/decisions": {"symbol": "CRVN", "action": "HOLD"}, "/watchlist": {"symbol": "ALVQ"},
+          "/alert-rules": {"symbol": "CRVN", "kind": "price_below", "threshold": 5},
+          "/snooze": {"symbol": "QNTX", "days": 7}, "/chat": {"messages": [{"role": "user", "content": "hi"}]}}
+
+def state():
+    return {"store": {k: demo_data.read_cache_text(demo_data.DEMO_STATE_ROOT / k) for k in demo_data.demo_state_keys()},
+            "db": list(_demo_database_connection().iterdump())}
+
+out = {"public": PUBLIC}
+with TestClient(api.app) as c:
+    def get(path, **kw):
+        r = c.get(path, headers=H, **kw); assert r.status_code == 200, (path, r.status_code, r.text[:300]); return r.json()
+    def post(path, body):
+        r = c.post(path, headers=H, json=body); assert r.status_code == 200, (path, r.status_code, r.text[:300]); return r.json()
+    out["health"] = c.get("/health").json()
+    before = state()
+
+    # 1) the calculations a visitor can run (must be identical in both modes)
+    a = post("/analyze", {"symbol": "CRVN"})
+    plan = get("/portfolio/plan", params={"deposit": 250})
+    out["calc"] = {
+        "analyze": {k: v for k, v in a.items() if k != "data_as_of"},       # the whole analysis but its timestamp
+        "review": {r["symbol"]: [r["action"], r["add_shares"], r["add_dollars"]] for r in get("/portfolio/review")["reviews"]},
+        "plan_250": [[s["deposit"], [[x["symbol"], x["dollars"]] for x in s["allocations"]]] for s in plan["scenarios"]],
+        "suggest": get("/portfolio/suggest/HRBL")["suggestion"],
+        "scout": [get("/scout", params=p) for p in ({"limit": 5}, {"limit": 3, "max_market_cap": 2e9, "min_off_high_pct": 25},
+                                                     {"limit": 30, "max_market_cap": 5e10, "min_off_high_pct": 5},
+                                                     {"limit": 10, "max_market_cap": 1e9, "min_off_high_pct": 40})],
+        "chart_tail": get("/chart/CRVN", params={"period": "1y"})["close"][-5:],
+        "signal": get("/signal/CRVN")["opportunity"]["opportunity_score"],
+        "screener": get("/screener", params={"symbols": "CRVN,LMTH"})["ranked"],
+        "news": get("/news/CRVN")["headline_count"],
+    }
+    out["history_after_analyze"] = len(get("/history/CRVN"))
+
+    # 2) inventory: every method of every route the API has
+    inventory = {}
+    for route in api.app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted(route.methods):
+            path = route.path.format(**PATH_SAMPLES)
+            r = c.request(method, path, headers=H, json=BODIES.get(route.path))
+            inventory[f"{method} {route.path}"] = r.status_code
+    out["inventory"] = inventory
+
+    if PUBLIC:
+        # 3) alternate spellings and methods of state-changing requests
+        attempts = {
+            "PUT //portfolio/manual": c.put("//portfolio/manual", headers=H, json=BODIES["/portfolio/manual"]),
+            "PUT /portfolio/manual/": c.put("/portfolio/manual/", headers=H, json=BODIES["/portfolio/manual"]),
+            "PUT /portfolio/%6danual": c.put("/portfolio/%6danual", headers=H, json=BODIES["/portfolio/manual"]),
+            "PUT /PORTFOLIO/MANUAL": c.put("/PORTFOLIO/MANUAL", headers=H, json=BODIES["/portfolio/manual"]),
+            "POST /monitor/scan?x=1": c.post("/monitor/scan?x=1", headers=H),
+            "POST /monitor/./scan": c.post("/monitor/./scan", headers=H),
+            "POST /decisions + override header": c.post("/decisions", headers={**H, "X-HTTP-Method-Override": "GET"},
+                                                        json=BODIES["/decisions"]),
+            "GET /decisions + override header PUT": c.get("/decisions", headers={**H, "X-HTTP-Method-Override": "DELETE"}),
+            "PATCH /watchlist": c.patch("/watchlist", headers=H, json=BODIES["/watchlist"]),
+            "OPTIONS /analyze": c.options("/analyze", headers=H),
+            "HEAD /alerts": c.head("/alerts", headers=H),
+            "GET /docs": c.get("/docs"), "GET /openapi.json": c.get("/openapi.json"), "GET /redoc": c.get("/redoc"),
+            "GET /chart/AAPL (real ticker)": c.get("/chart/AAPL", headers=H),
+            "POST /analyze AAPL": c.post("/analyze", headers=H, json={"symbol": "AAPL"}),
+            "POST /analyze not JSON": c.post("/analyze", headers={**H, "content-type": "application/json"}, content=b"{"),
+            "POST /analyze 9 KB": c.post("/analyze", headers={**H, "content-type": "application/json"},
+                                         content=b'{"symbol":"CRVN","pad":"' + b"x" * 9000 + b'"}'),
+            "POST /analyze 9 KB chunked": c.post("/analyze", headers={**H, "content-type": "application/json"},
+                                                 content=(b"x" * 1024 for _ in range(9))),
+            "GET /screener 41 symbols": c.get("/screener", headers=H, params={"symbols": ",".join(["CRVN"] * 41)}),
+            "GET /screener unknown": c.get("/screener", headers=H, params={"symbols": "CRVN,AAPL"}),
+            "GET /scout limit 51": c.get("/scout", headers=H, params={"limit": 51}),
+            "GET /scout limit nan": c.get("/scout", headers=H, params={"limit": "lots"}),
+            "GET /portfolio/plan deposit 1e7": c.get("/portfolio/plan", headers=H, params={"deposit": 1e7}),
+            "GET /portfolio/plan deposit -1": c.get("/portfolio/plan", headers=H, params={"deposit": -1}),
+            "GET /chart period 99y": c.get("/chart/CRVN", headers=H, params={"period": "99y"}),
+            "GET /decisions symbol unknown": c.get("/decisions", headers=H, params={"symbol": "AAPL"}),
+            "GET /alerts 2 KB query": c.get("/alerts?" + "a=" + "b" * 2048, headers=H),
+        }
+        out["attempts"] = {k: r.status_code for k, r in attempts.items()}
+        out["read_only_message"] = attempts["PATCH /watchlist"].json()["detail"]
+
+        # 4) the second lock: code that bypasses the gate still cannot change the state
+        direct = {}
+        def attempt(label, fn):
+            try:
+                fn(); direct[label] = "CHANGED"
+            except Exception as exc:
+                direct[label] = f"{type(exc).__name__}: {exc}"[:160]
+        def orm_insert():
+            db = SessionLocal()
+            try:
+                db.add(DecisionRecord(symbol="CRVN", action="HOLD")); db.commit()
+            finally:
+                db.close()
+        attempt("store: save portfolio", lambda: portfolio_source.save_manual(cash=1.0, holdings=[]))
+        attempt("store: save signals", lambda: signal_cache.save({}))
+        attempt("store: remove a key", lambda: demo_data.remove_cache_file(demo_data.DEMO_STATE_ROOT / "signals.json"))
+        attempt("database: ORM insert", orm_insert)
+        attempt("database: raw DELETE", lambda: _demo_database_connection().execute("DELETE FROM alerts"))
+        attempt("database: raw CREATE", lambda: _demo_database_connection().execute("CREATE TABLE x (y)"))
+        def with_session(fn):
+            def run():
+                with SessionLocal() as db:                  # returns the single connection to the pool afterwards
+                    return fn(db)
+            return run
+        attempt("endpoint called directly", with_session(lambda db: api.log_decision(DecisionCreate(symbol="CRVN", action="HOLD"), db)))
+        attempt("startup scan called directly", with_session(api.monitor_scan))
+        out["direct"] = direct
+    after = state()
+    out["state_unchanged"] = after == before
+    out["state_keys"] = sorted(before["store"])
+    out["db_rows"] = len(before["db"])
+out["fs_mutations"] = FS_EVENTS
+out["sqlite_opens"] = sorted(set(SQLITE_OPENS))
+print("PUBLIC " + json.dumps(out, default=str))
+'''
+
+PUBLIC_ALLOWED = {"GET /health", "GET /portfolio", "GET /portfolio/status", "GET /alerts", "GET /decisions",
+                  "GET /watchlist", "GET /alert-rules", "GET /monitor/shortlist", "GET /chat/status",
+                  "GET /history/{symbol}", "GET /chart/{symbol}", "GET /news/{symbol}", "POST /analyze",
+                  "GET /portfolio/review", "GET /portfolio/plan", "GET /portfolio/suggest/{symbol}",
+                  "GET /signal/{symbol}", "GET /screener", "GET /scout"}
+PUBLIC_REFUSED = {"PUT /portfolio/manual", "POST /monitor/scan", "POST /monitor/wide-scan", "POST /decisions",
+                  "POST /watchlist", "DELETE /watchlist/{symbol}", "POST /alert-rules", "DELETE /alert-rules/{rule_id}",
+                  "POST /snooze", "POST /chat"}
+
+
+def _public_workload(tmp_path: Path, public: bool) -> dict:
+    extra = {"DEMO_PUBLIC": "true"} if public else {}
+    out = _run(["-c", PUBLIC_WORKLOAD], _clean_env(tmp_path / ("public" if public else "local"), **extra), timeout=600)
+    lines = [ln for ln in out.stdout.splitlines() if ln.startswith("PUBLIC ")]
+    assert out.returncode == 0 and lines, out.stdout[-3000:] + out.stderr[-6000:]
+    result = json.loads(lines[-1][len("PUBLIC "):])
+    assert result["public"] is public
+    assert result["fs_mutations"] == [] and result["sqlite_opens"] == [":memory:"]     # no file, either mode
+    return result
+
+
+@pytest.fixture(scope="module")
+def public_and_local(tmp_path_factory) -> tuple:
+    root = tmp_path_factory.mktemp("public-mode")
+    for sub in ("public", "local"):
+        (root / sub).mkdir()
+    return _public_workload(root, public=True), _public_workload(root, public=False)
+
+
+def test_every_api_route_is_classified_for_the_public_demo(public_and_local):
+    """A route added later without a decision about the public demo fails here (the gate refuses it by default)."""
+    public, _ = public_and_local
+    assert set(public["inventory"]) == PUBLIC_ALLOWED | PUBLIC_REFUSED
+    import backend.main as api
+    assert {f"{m} {p}" for m, p in api.PUBLIC_ROUTES} == PUBLIC_ALLOWED
+
+
+def test_public_demo_refuses_every_state_change_and_serves_every_read(public_and_local):
+    public, _ = public_and_local
+    assert {k: v for k, v in public["inventory"].items() if k in PUBLIC_REFUSED} == {k: 403 for k in PUBLIC_REFUSED}
+    assert {k: v for k, v in public["inventory"].items() if k in PUBLIC_ALLOWED} == {k: 200 for k in PUBLIC_ALLOWED}
+    assert "read-only public demo" in public["read_only_message"] and "./start_demo.sh" in public["read_only_message"]
+    assert public["health"] == {"status": "ok", "mode": "demo", "public": True}
+
+
+def test_public_demo_state_is_byte_identical_after_every_kind_of_request(public_and_local):
+    public, _ = public_and_local
+    assert public["state_unchanged"] is True                      # in-memory store and full database dump
+    assert public["history_after_analyze"] == 0                   # an analysis is a calculation, not a record
+    assert public["state_keys"] == ["manual_portfolio.json", "shortlist.json", "signals.json"] and public["db_rows"] > 0
+
+
+def test_alternate_paths_methods_and_inputs_cannot_bypass_the_public_gate(public_and_local):
+    attempts = public_and_local[0]["attempts"]
+    assert attempts == {
+        "PUT //portfolio/manual": 404, "PUT /portfolio/manual/": 404, "PUT /portfolio/%6danual": 403,
+        "PUT /PORTFOLIO/MANUAL": 404, "POST /monitor/scan?x=1": 403, "POST /monitor/./scan": 403,
+        "POST /decisions + override header": 403, "GET /decisions + override header PUT": 200,
+        "PATCH /watchlist": 403, "OPTIONS /analyze": 403, "HEAD /alerts": 403,
+        "GET /docs": 404, "GET /openapi.json": 404, "GET /redoc": 404,
+        "GET /chart/AAPL (real ticker)": 404, "POST /analyze AAPL": 404, "POST /analyze not JSON": 422,
+        "POST /analyze 9 KB": 413, "POST /analyze 9 KB chunked": 413,
+        "GET /screener 41 symbols": 422, "GET /screener unknown": 404, "GET /scout limit 51": 422,
+        "GET /scout limit nan": 422, "GET /portfolio/plan deposit 1e7": 422, "GET /portfolio/plan deposit -1": 422,
+        "GET /chart period 99y": 422, "GET /decisions symbol unknown": 404, "GET /alerts 2 KB query": 414,
+    }
+
+
+def test_public_state_itself_refuses_changes_that_bypass_the_gate(public_and_local):
+    direct = public_and_local[0]["direct"]
+    assert "CHANGED" not in direct.values(), direct
+    for label in ("store: save portfolio", "store: save signals", "store: remove a key"):
+        assert direct[label].startswith("PublicDemoReadOnly"), (label, direct[label])
+    for label in ("database: ORM insert", "database: raw DELETE", "database: raw CREATE", "endpoint called directly",
+                  "startup scan called directly"):
+        assert "readonly database" in direct[label] or "PublicDemoReadOnly" in direct[label], (label, direct[label])
+
+
+def test_public_demo_calculates_exactly_like_the_interactive_demo(public_and_local):
+    public, local = public_and_local
+    assert public["calc"] == local["calc"]
+    assert public["calc"]["review"] == {"VLMR": ["HOLD", 0, 0.0], "QNTX": ["REVIEW", 0, 0.0], "HRBL": ["ADD", 1, 27.35]}
+    assert any(deposit == 250 for deposit, _ in public["calc"]["plan_250"])      # the what-if deposit was computed
+
+
+def test_local_demo_stays_fully_interactive(public_and_local):
+    _, local = public_and_local
+    assert local["health"] == {"status": "ok", "mode": "demo", "public": False}
+    expected = {k: 200 for k in PUBLIC_ALLOWED | PUBLIC_REFUSED}
+    expected["POST /chat"] = 503                                  # hosted chat is off in every demo
+    assert local["inventory"] == expected
+    assert local["history_after_analyze"] == 1 and local["state_unchanged"] is False
+
+
+def test_public_mode_requires_demo_mode(tmp_path):
+    out = _run(["-c", "import src"], _clean_env(tmp_path, DEMO_MODE="false", DEMO_PUBLIC="true"))
+    assert out.returncode != 0
+    assert "DemoIsolationError" in out.stderr and "DEMO_PUBLIC requires DEMO_MODE=true" in out.stderr
+
+
+def test_public_state_locks_are_refused_outside_public_mode():
+    import backend.main  # noqa: F401  (normal mode: imports the app without demo mode)
+    from src.db import database
+    with pytest.raises(RuntimeError, match="public demo only"):
+        demo_data.freeze_demo_state()
+    with pytest.raises(RuntimeError, match="public demo only"):
+        database.make_demo_database_read_only()
+    assert demo_data.demo_state_frozen() is False
+
+
+# Excessive requests: a real uvicorn server in public mode, its CPU-heavy route slowed down so the limits are reached
+# deterministically.  Bounded both ways: requests over the limit are answered 503 (at once when the queue is full,
+# after a short wait otherwise), cheap requests keep being served, nothing leaks, and the demo recovers.
+LOAD = r'''
+import json, os, socket, threading, time
+import requests, uvicorn
+import backend.main as api
+api.PUBLIC_CONCURRENCY["heavy"] = (2, 3, 1.0)          # 2 running, 3 waiting, waits of at most 1 s
+original = api.portfolio_source.get_portfolio
+def slow_portfolio(*a, **k):
+    time.sleep(float(os.environ["HOLD_SECONDS"]))
+    return original(*a, **k)
+s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=port, log_level="error"))
+threading.Thread(target=server.run, daemon=True).start()
+while not server.started:
+    time.sleep(0.05)
+base, H = f"http://127.0.0.1:{port}", {"X-API-Key": os.environ["API_KEY"]}
+requests.get(base + "/health", timeout=10)               # builds the middleware stack with the limits above
+slots = None                                             # the gate's slot counters, found in the middleware chain
+app = api.app.middleware_stack
+while app is not None and slots is None:
+    slots = getattr(app, "slots", None); app = getattr(app, "app", None)
+# A response can reach the client just before the gate's `finally` releases its slot (on the stdlib asyncio loop
+# the bytes leave at once), so the counters are read once every release has happened, not mid-flight.  Each
+# release notifies; the wait is bounded, and a slot that is never released shows in the counters reported.
+released = threading.Condition()
+def notifying(release):
+    def release_and_notify():
+        release()
+        with released:
+            released.notify_all()
+    return release_and_notify
+for v in slots.values():
+    v.release = notifying(v.release)
+def counters():
+    return {k: [v.active, v.queued] for k, v in slots.items()}
+api.portfolio_source.get_portfolio = slow_portfolio
+results, light = [], []
+def heavy(i):
+    t = time.monotonic(); r = requests.get(base + "/portfolio/review", headers=H, timeout=60)
+    results.append([r.status_code, round(time.monotonic() - t, 2), r.headers.get("retry-after")])
+threads = [threading.Thread(target=heavy, args=(i,)) for i in range(12)]
+t0 = time.monotonic()
+for t in threads:
+    t.start(); time.sleep(0.02)
+time.sleep(0.3)
+for _ in range(5):                                       # cheap reads stay fast during the burst
+    t = time.monotonic(); r = requests.get(base + "/alerts", headers=H, timeout=10)
+    light.append([r.status_code, round(time.monotonic() - t, 2)])
+for t in threads:
+    t.join()
+burst = round(time.monotonic() - t0, 2)
+api.portfolio_source.get_portfolio = original
+after = requests.get(base + "/portfolio/review", headers=H, timeout=60).status_code
+with released:                                           # all slots back, or 10 s pass and the leak is reported
+    released.wait_for(lambda: all(c == [0, 0] for c in counters().values()), timeout=10)
+print("LOAD " + json.dumps({"heavy": sorted(results), "light": light, "burst_seconds": burst, "after": after,
+                            "slots": counters()}))
+server.should_exit = True
+'''
+
+
+def test_excessive_requests_are_rejected_quickly_and_the_demo_recovers(tmp_path):
+    out = _run(["-c", LOAD], _clean_env(tmp_path, DEMO_PUBLIC="true", HOLD_SECONDS="3"), timeout=300)
+    lines = [ln for ln in out.stdout.splitlines() if ln.startswith("LOAD ")]
+    assert out.returncode == 0 and lines, out.stdout[-3000:] + out.stderr[-6000:]
+    load = json.loads(lines[-1][len("LOAD "):])
+    codes = [r[0] for r in load["heavy"]]
+    assert codes.count(200) == 2 and codes.count(503) == 10, load       # 2 slots held for 3 s; nothing else got in
+    rejected = [r for r in load["heavy"] if r[0] == 503]
+    assert all(r[2] == "5" for r in rejected)                          # Retry-After on every rejection
+    assert sum(r[1] < 0.5 for r in rejected) == 7                      # queue full: answered at once
+    assert sum(0.9 <= r[1] < 2.5 for r in rejected) == 3               # queued: answered after the 1 s wait
+    assert all(code == 200 and seconds < 1.0 for code, seconds in load["light"])   # cheap reads unaffected
+    assert load["burst_seconds"] < 8                                   # no unbounded waiting
+    assert load["after"] == 200 and load["slots"] == {"light": [0, 0], "heavy": [0, 0]}   # recovered, nothing leaked
+
+
+# The dashboard in public mode, against a real public API: state-changing controls are shown, disabled and
+# explained; the calculations (Analyze) still run.
+PUBLIC_DASHBOARD = r'''
+import json, os, socket, threading, time
+import uvicorn
+s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+server = uvicorn.Server(uvicorn.Config("backend.main:app", host="127.0.0.1", port=port, log_level="error"))
+threading.Thread(target=server.run, daemon=True).start()
+while not server.started:
+    time.sleep(0.05)
+os.environ["API_URL"] = f"http://127.0.0.1:{port}"
+from streamlit.testing.v1 import AppTest
+at = AppTest.from_file("src/dashboard.py", default_timeout=180)
+at.run()
+def disabled(key):
+    found = [b for b in at.button if b.key == key]
+    return found[0].disabled if found else None
+report = {"exceptions": [str(e.value) for e in at.exception], "errors": [e.value for e in at.error],
+          "captions": [c.value for c in at.caption],
+          "disabled": {k: disabled(k) for k in ("scan_btn", "wide_scan_btn", "save_manual")},
+          "snooze_disabled": [b.disabled for b in at.button if (b.key or "").startswith("snooze_")]}
+analyze = next(b for b in at.button if b.label == "Analyze")
+analyze.click().run()
+report["after_analyze"] = {"exceptions": [str(e.value) for e in at.exception], "errors": [e.value for e in at.error],
+                           "rendered": any("Log a decision" in m.value for m in at.markdown),
+                           "disabled": {k: disabled(k) for k in ("dec_log", "analyze_watchlist", "rule_add")}}
+print("DASH " + json.dumps(report))
+server.should_exit = True
+'''
+
+
+def test_public_dashboard_disables_and_explains_state_changing_controls(tmp_path):
+    out = _run(["-c", PUBLIC_DASHBOARD], _clean_env(tmp_path, DEMO_PUBLIC="true"), timeout=600)
+    lines = [ln for ln in out.stdout.splitlines() if ln.startswith("DASH ")]
+    assert out.returncode == 0 and lines, out.stdout[-3000:] + out.stderr[-6000:]
+    d = json.loads(lines[-1][len("DASH "):])
+    assert d["exceptions"] == [] and d["errors"] == []
+    assert d["disabled"] == {"scan_btn": True, "wide_scan_btn": True, "save_manual": True}
+    assert d["snooze_disabled"] and all(d["snooze_disabled"])
+    assert any("Read-only public demo" in c for c in d["captions"])
+    after = d["after_analyze"]
+    assert after["exceptions"] == [] and after["errors"] == [] and after["rendered"]       # Analyze still works
+    assert after["disabled"] == {"dec_log": True, "analyze_watchlist": True, "rule_add": True}
+
+
+INTERACTIVE_API_STAND_IN = r'''
+import http.server, json, os, threading
+class Interactive(http.server.BaseHTTPRequestHandler):      # a demo API that is NOT read-only
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "mode": "demo", "public": False}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+api = http.server.HTTPServer(("127.0.0.1", 0), Interactive)
+threading.Thread(target=api.serve_forever, daemon=True).start()
+os.environ["API_URL"] = f"http://127.0.0.1:{api.server_address[1]}"
+from streamlit.testing.v1 import AppTest
+at = AppTest.from_file("src/dashboard.py", default_timeout=60)
+at.run()
+print("DASH " + json.dumps({"errors": [e.value for e in at.error], "markdown": len(at.markdown)}))
+api.shutdown()
+'''
+
+
+def test_public_dashboard_refuses_an_api_that_accepts_changes(tmp_path):
+    out = _run(["-c", INTERACTIVE_API_STAND_IN], _clean_env(tmp_path, DEMO_PUBLIC="true"), timeout=300)
+    lines = [ln for ln in out.stdout.splitlines() if ln.startswith("DASH ")]
+    assert out.returncode == 0 and lines, out.stdout[-3000:] + out.stderr[-6000:]
+    d = json.loads(lines[-1][len("DASH "):])
+    assert d["errors"] and "read-only public demo but its API accepts changes" in d["errors"][0]

@@ -18,11 +18,16 @@ INN = {"status": "not_applicable", "score": None, "reasons": []}
 
 
 def analyze(fin, opp=OPP_OK, fin_error=None):
+    # Every external source is local (price history, earnings date, saved model): no market-data service is contacted.
+    from tests.test_general_scoring import local_history
     a = StockAnalyzer()
     fetch = patch.object(a.financial_analyzer, "get_data", side_effect=fin_error) if fin_error else \
         patch.object(a.financial_analyzer, "get_data", return_value=fin)
     with fetch, patch.object(a.news, "get_sentiment_summary", return_value=NEWS), \
             patch.object(a.innovation, "get", return_value=INN), \
+            patch.object(a.opportunity, "get_history", return_value=local_history()), \
+            patch("src.analysis.volume_watch.next_earnings_date", return_value=None), \
+            patch("src.stock_analyzer.return_model.predict_summary", return_value=None), \
             patch.object(a.opportunity, "analyze", return_value=opp):
         return a.analyze_company("X")
 

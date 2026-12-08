@@ -336,6 +336,10 @@ code { color:var(--accent) !important; background:color-mix(in srgb, var(--accen
   background:var(--accent) !important; color:var(--on-accent) !important; border:1px solid var(--accent) !important; border-radius:8px !important; }
 [data-testid^="stBaseButton"] * { color:var(--on-accent) !important; }
 [data-testid^="stBaseButton"]:hover { filter:brightness(1.08); }
+/* a disabled button (e.g. a control that changes shared state in the read-only public demo) must look unavailable */
+[data-testid^="stBaseButton"]:disabled { background:var(--surface2) !important; border:1px dashed var(--line) !important;
+  cursor:not-allowed !important; filter:none !important; }
+[data-testid^="stBaseButton"]:disabled * { color:var(--muted) !important; }
 [data-testid="stBaseButton-segmented_control"], [data-testid="stBaseButton-segmented_controlActive"], [data-testid="stBaseButton-pills"] {
   background:var(--surface) !important; border:1px solid var(--line) !important; }
 [data-testid="stBaseButton-segmented_control"] *, [data-testid="stBaseButton-pills"] * { color:var(--text) !important; }

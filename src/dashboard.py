@@ -24,7 +24,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from src import ui_theme as ui
-from src.demo_data import INSTRUMENTS, atomic_write_text, is_demo_mode, read_cache_text
+from src.demo_data import INSTRUMENTS, atomic_write_text, is_demo_mode, is_public_mode, read_cache_text
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
 API_KEY = os.getenv("API_KEY", "")
@@ -36,10 +36,20 @@ RELOGIN_CMD = "python -m src.robinhood_reader --login"
 # labels over a live API.  `say(live, demo)` picks the wording that is true for the running mode.
 DEMO = is_demo_mode()
 DEMO_DEFAULT_SYMBOL = "CRVN"
+# Read-only public demo (DEMO_PUBLIC): controls that would change the shared demo state are shown but disabled.
+# The API refuses those requests regardless (backend/main.py); this only explains it to the visitor.
+PUBLIC = is_public_mode()
+READ_ONLY_HELP = ("Turned off in the public demo, so every visitor sees the same sample data. "
+                  "Run the demo locally (./start_demo.sh) to try it.")
 
 
 def say(live: str, demo: str) -> str:
     return demo if DEMO else live
+
+
+def unless_public(help_text: str) -> str:
+    """A control's tooltip: why it is disabled in the public demo, else its usual help."""
+    return READ_ONLY_HELP if PUBLIC else help_text
 
 
 # ----------------------------------------------------------------------------- API
@@ -71,16 +81,23 @@ def api_online() -> bool:
     return backend_mode() is not None
 
 
-def backend_mode():
-    """'demo' or 'live' as reported by the API's /health, or None if it can't be reached (checked once per run)."""
-    if "_backend_mode" not in st.session_state.get("_run_cache", {}):
+def backend_health():
+    """The API's /health answer ({"mode": "demo"|"live", "public": bool}), or None if it can't be reached
+    (checked once per run)."""
+    if "_backend_health" not in st.session_state.get("_run_cache", {}):
         try:
             resp = requests.get(f"{API_URL}/health", timeout=3)
-            mode = (resp.json().get("mode") or "live") if resp.ok else None
+            health = resp.json() if resp.ok else None
         except (requests.RequestException, ValueError):
-            mode = None
-        st.session_state.setdefault("_run_cache", {})["_backend_mode"] = mode
-    return st.session_state["_run_cache"]["_backend_mode"]
+            health = None
+        st.session_state.setdefault("_run_cache", {})["_backend_health"] = health if isinstance(health, dict) else None
+    return st.session_state["_run_cache"]["_backend_health"]
+
+
+def backend_mode():
+    """'demo' or 'live' as reported by the API's /health, or None if it can't be reached."""
+    health = backend_health()
+    return (health.get("mode") or "live") if health is not None else None
 
 
 def html(markup: str):
@@ -227,13 +244,18 @@ def sidebar():
             st.caption("…or enter holdings by hand below.")
 
         with st.expander("Edit holdings manually"):
-            cash = st.number_input("Cash ($)", min_value=0.0, value=0.0, step=1.0, key="manual_cash",
-                                   help="Enter your buying power if it differs from cash (e.g. unsettled funds).")
-            up = st.file_uploader("Import CSV", type="csv", help="Columns: symbol, quantity; optional: price, average_buy_price")
-            df = pd.read_csv(up) if up is not None else pd.DataFrame(
+            if PUBLIC:
+                st.caption("Editing the sample portfolio is turned off in the public demo. "
+                           "Run the demo locally (./start_demo.sh) to enter your own holdings.")
+            cash = st.number_input("Cash ($)", min_value=0.0, value=0.0, step=1.0, key="manual_cash", disabled=PUBLIC,
+                                   help=unless_public("Enter your buying power if it differs from cash (e.g. unsettled funds)."))
+            up = st.file_uploader("Import CSV", type="csv", disabled=PUBLIC,
+                                  help=unless_public("Columns: symbol, quantity; optional: price, average_buy_price"))
+            df = pd.read_csv(up) if (up is not None and not PUBLIC) else pd.DataFrame(
                 {"symbol": [""], "quantity": [0.0], "price": [None], "average_buy_price": [None]})
-            edited = st.data_editor(df, num_rows="dynamic", key="manual_holdings", hide_index=True)
-            if st.button("Save holdings", key="save_manual", width="stretch"):
+            edited = st.data_editor(df, num_rows="dynamic", key="manual_holdings", hide_index=True, disabled=PUBLIC)
+            if st.button("Save holdings", key="save_manual", width="stretch", disabled=PUBLIC,
+                         help=unless_public("Replace the portfolio with these holdings")):
                 def num(v):
                     return None if pd.isna(v) else float(v)
                 holdings = [{"symbol": str(r["symbol"]), "quantity": float(r["quantity"] or 0), "price": num(r.get("price")),
@@ -255,12 +277,14 @@ def sidebar():
                 for w in wl:
                     wc = st.columns([3, 1])
                     wc[0].markdown(f'<span class="symbol">{ui.esc(w["symbol"])}</span>', unsafe_allow_html=True)
-                    if wc[1].button("✕", key=f"wl_rm_{w['symbol']}", help="Remove"):
+                    if wc[1].button("✕", key=f"wl_rm_{w['symbol']}", help=unless_public("Remove"), disabled=PUBLIC):
                         try:
                             api_delete(f"/watchlist/{w['symbol']}")
                         except Exception as e:
                             st.error(explain_error(e))
                         st.rerun()
+            elif PUBLIC:
+                st.caption("Empty in the public demo: adding to the watchlist is turned off.")
             else:
                 st.caption("Nothing added yet. Use \"+ Watchlist\" on the Scout or Analyze tab.")
             st.markdown("**Your custom alert rules**")
@@ -275,16 +299,21 @@ def sidebar():
                     label = {"price_below": "below", "price_above": "above", "volume_x": "volume ≥"}[rr["kind"]]
                     unit = "x" if rr["kind"] == "volume_x" else ""
                     rc[0].caption(f"{rr['symbol']}: {label} {rr['threshold']:g}{unit}")
-                    if rc[1].button("✕", key=f"rule_rm_{rr['id']}", help="Cancel"):
+                    if rc[1].button("✕", key=f"rule_rm_{rr['id']}", help=unless_public("Cancel"), disabled=PUBLIC):
                         try:
                             api_delete(f"/alert-rules/{rr['id']}")
                         except Exception as e:
                             st.error(explain_error(e))
                         st.rerun()
+            elif PUBLIC:
+                st.caption("None: adding alert rules is turned off in the public demo.")
             else:
                 st.caption("None set. Add one from the Analyze tab.")
         st.divider()
-        if DEMO:
+        if PUBLIC:
+            st.caption("Public demo: every figure is synthetic, and it is read-only. Explore, analyze and plan freely; "
+                       "saving, scanning and logging are turned off so every visitor sees the same sample data.")
+        elif DEMO:
             st.caption("Public demo: every figure is synthetic. Edits you make here change only this demo's "
                        "sample data, and it resets when the demo restarts.")
         st.caption("Analysis and decision support only. It never places orders, and nothing here is financial advice.")
@@ -377,7 +406,8 @@ def shortlist_panel():
                             + say("small/mid-caps", "fictional small/mid-caps")
                             + f", ranked by price alone ({sl['age_hours']:.0f}h ago). "
                             + say("The monitor checks news and fundamentals for these every scan.",
-                                  "The Scan button checks news and fundamentals for these."))
+                                  "The startup scan checked news and fundamentals for these." if PUBLIC
+                                  else "The Scan button checks news and fundamentals for these."))
             html(ui.table(
                 [("symbol", "Symbol", "text"), ("score", "Setup", "bar"), ("off", "Off high", "pct"), ("rsi", "RSI", "num"),
                  ("turning", "Turning", "text"), ("price", "Price", "money")],
@@ -386,9 +416,9 @@ def shortlist_panel():
         else:
             st.caption(say("The monitor builds this automatically on its first run (a few minutes).",
                            "Not built yet. Press Rebuild now (a few seconds on the demo's 30 fictional stocks)."))
-        if st.button("Rebuild now", key="wide_scan_btn",
-                     help=say("Re-rank the whole S&P 400/600 by price (a few minutes)",
-                              "Re-rank the demo's 30 fictional small/mid-caps by price")):
+        if st.button("Rebuild now", key="wide_scan_btn", disabled=PUBLIC,
+                     help=unless_public(say("Re-rank the whole S&P 400/600 by price (a few minutes)",
+                                            "Re-rank the demo's 30 fictional small/mid-caps by price"))):
             with st.spinner(say("Downloading prices for about a thousand stocks…", "Ranking the demo universe…")):
                 try:
                     api_post("/monitor/wide-scan", timeout=600)
@@ -463,8 +493,9 @@ def overview_tab():
         with st.container(key="hdr-signals"):
             head = st.columns([3, 1])
         head[0].markdown("### Signal feed")
-        if head[1].button("Scan", key="scan_btn", width="stretch",
-                          help=say("Run the news + price monitor now", "Run the news + price check once, on the synthetic data")):
+        if head[1].button("Scan", key="scan_btn", width="stretch", disabled=PUBLIC,
+                          help=unless_public(say("Run the news + price monitor now",
+                                                 "Run the news + price check once, on the synthetic data"))):
             with st.spinner("Scanning headlines and prices…"):
                 try:
                     result = api_post("/monitor/scan")
@@ -475,14 +506,18 @@ def overview_tab():
         st.caption("Flags a stock only when it's well below its 52-week high **and** news coverage is heating up with positive tone. "
                    "A screening aid, not a prediction.")
         shortlist_panel()
-        if DEMO:
+        if PUBLIC:
+            note("caption", "Background monitoring is off in this demo. Alerts below come from the scan run when the "
+                            "demo started (Scan and Snooze are turned off in the public demo).")
+        elif DEMO:
             note("caption", "Background monitoring is off in this demo. Alerts below come from the scan run when the "
                             "demo started, or from pressing Scan.")
         if not alerts:
             html(say('<div class="empty"><b>No alerts yet</b>The monitor scans every 30 minutes. Quiet is normal: '
                      "the filter is deliberately strict.</div>",
-                     '<div class="empty"><b>No alerts yet</b>Press Scan to run the news + price check now. Quiet is '
-                     "normal: the filter is deliberately strict.</div>"))
+                     '<div class="empty"><b>No alerts yet</b>'
+                     + ("The startup scan raised none." if PUBLIC else "Press Scan to run the news + price check now.")
+                     + " Quiet is normal: the filter is deliberately strict.</div>"))
         else:
             with st.container(border=True):
                 for a in alerts[:8]:
@@ -495,7 +530,8 @@ def overview_tab():
                          + f'<span class="feed-meta">{ui.esc(relative_time(a.get("created_at")))}</span>'
                          + f'<div style="color:var(--muted);margin-top:.25rem">{ui.esc("; ".join(m.get("reasons") or []))}</div></div>',
                          unsafe_allow_html=True)
-                    if fc[1].button("Snooze 7d", key=f"snooze_{a['id']}", help=f"Silence {m['symbol']} alerts for 7 days"):
+                    if fc[1].button("Snooze 7d", key=f"snooze_{a['id']}", disabled=PUBLIC,
+                                    help=unless_public(f"Silence {m['symbol']} alerts for 7 days")):
                         try:
                             api_post("/snooze", {"symbol": m["symbol"], "days": 7})
                             st.toast(f"{m['symbol']} snoozed for 7 days.")
@@ -535,7 +571,9 @@ def overview_tab():
                                    "good" if tr["avg_return_pct"] > 0 else "warn"), unsafe_allow_html=True)
             rows = log.get("decisions") or []
             if not rows:
-                html('<div class="empty"><b>Nothing logged yet</b>Use "Log a decision" on the Analyze tab.</div>')
+                html('<div class="empty"><b>Nothing logged yet</b>'
+                     + ("Logging decisions is turned off in the public demo." if PUBLIC
+                        else 'Use "Log a decision" on the Analyze tab.') + "</div>")
             else:
                 html(ui.table(
                     [("symbol", "Symbol", "text"), ("action", "Action", "badge"), ("amount", "Amount", "money"),
@@ -565,6 +603,7 @@ def plan_tab():
     with st.form("plan_form", border=False):
         c = st.columns([2, 2, 1])
         custom = c[0].number_input("Also compare a deposit of ($)", min_value=0.0, value=0.0, step=25.0,
+                                   max_value=1_000_000.0 if PUBLIC else None,       # the public demo's input bound
                                    help="Optional extra scenario next to the standard tiers")
         c[1].write("")
         run = c[2].form_submit_button("Build plan", width="stretch")
@@ -831,11 +870,15 @@ def analyze_tab():
         st.caption(say("Records what you decided — never an order. Later, this shows the real price move since, good calls and bad calls alike.",
                        "Records what you decided — never an order. In the full app it later shows the real price move "
                        "since; demo prices are fixed, so here it only shows the log working."))
+        if PUBLIC:
+            st.caption("Logging decisions, the watchlist and custom alerts are turned off in the public demo. "
+                       "Run the demo locally (./start_demo.sh) to try them.")
         dc = st.columns([1, 1, 2, 1])
-        action = dc[0].selectbox("Action", ["BUY", "HOLD", "SKIP", "TRIM"], key="dec_action")
-        amount = dc[1].number_input("Amount ($)", min_value=0.0, value=0.0, step=5.0, key="dec_amount")
-        note = dc[2].text_input("Note (optional)", key="dec_note", placeholder="why you made this call")
-        if dc[3].button("Log it", key="dec_log", width="stretch"):
+        action = dc[0].selectbox("Action", ["BUY", "HOLD", "SKIP", "TRIM"], key="dec_action", disabled=PUBLIC)
+        amount = dc[1].number_input("Amount ($)", min_value=0.0, value=0.0, step=5.0, key="dec_amount", disabled=PUBLIC)
+        note = dc[2].text_input("Note (optional)", key="dec_note", placeholder="why you made this call", disabled=PUBLIC)
+        if dc[3].button("Log it", key="dec_log", width="stretch", disabled=PUBLIC,
+                        help=unless_public("Record this decision (never an order)")):
             try:
                 api_post("/decisions", {"symbol": symbol, "action": action,
                                         "amount_usd": amount or None, "note": note or None,
@@ -844,7 +887,8 @@ def analyze_tab():
             except Exception as e:
                 st.error(explain_error(e))
         wc = st.columns([1, 3])
-        if wc[0].button("+ Watchlist", key="analyze_watchlist", width="stretch"):
+        if wc[0].button("+ Watchlist", key="analyze_watchlist", width="stretch", disabled=PUBLIC,
+                        help=unless_public(f"Add {symbol} to your watchlist")):
             try:
                 api_post("/watchlist", {"symbol": symbol})
                 st.toast(f"Added {symbol} to your watchlist.")
@@ -852,13 +896,14 @@ def analyze_tab():
                 st.error(explain_error(e))
         with st.expander(f"Set your own price/volume alert for {symbol}"):
             rc = st.columns([1, 1, 1])
-            kind = rc[0].selectbox("Alert when", ["price_below", "price_above", "volume_x"], key="rule_kind",
+            kind = rc[0].selectbox("Alert when", ["price_below", "price_above", "volume_x"], key="rule_kind", disabled=PUBLIC,
                                    format_func=lambda k: {"price_below": "price drops below", "price_above": "price rises above",
                                                           "volume_x": "volume is at least (x normal)"}[k])
             default_t = opp.get("latest_price") or 10.0
-            threshold = rc[1].number_input("Threshold", min_value=0.01,
+            threshold = rc[1].number_input("Threshold", min_value=0.01, disabled=PUBLIC,
                                            value=float(default_t if kind != "volume_x" else 2.0), key="rule_threshold")
-            if rc[2].button("Add alert", key="rule_add", width="stretch"):
+            if rc[2].button("Add alert", key="rule_add", width="stretch", disabled=PUBLIC,
+                            help=unless_public("Fires once, then clears itself")):
                 try:
                     api_post("/alert-rules", {"symbol": symbol, "kind": kind, "threshold": threshold})
                     st.toast(f"Alert set for {symbol}. Fires once, then clears itself.")
@@ -938,7 +983,8 @@ def scout_tab():
             head = st.columns([3, 2])
             head[0].markdown(ui.badge(pick.get("verdict") or "NO DATA") + f' <span class="feed-meta">{ui.esc(pick.get("company_name"))}</span>',
                              unsafe_allow_html=True)
-            if head[1].button("+ Watchlist", key=f"wl_{pick['symbol']}", width="stretch"):
+            if head[1].button("+ Watchlist", key=f"wl_{pick['symbol']}", width="stretch", disabled=PUBLIC,
+                              help=unless_public(f"Add {pick['symbol']} to your watchlist")):
                 try:
                     api_post("/watchlist", {"symbol": pick["symbol"]})
                     st.toast(f"Added {pick['symbol']} to your watchlist — "
@@ -1104,7 +1150,7 @@ def save_theme(key):
 
 
 def main():
-    global T, DEMO
+    global T, DEMO, PUBLIC
     # "auto": expanded on desktop, collapsed on phones (where an open sidebar covers the page and its demo notice).
     st.set_page_config(page_title=say("StockHelp//101", "StockHelp//101 · Demo"), layout="wide", page_icon="🐧",
                        initial_sidebar_state="auto")
@@ -1114,7 +1160,13 @@ def main():
         st.error("Configuration error: this dashboard runs in demo mode but its API serves live data. "
                  "Refusing to show live data under demo labels. Start both with ./start_demo.sh.")
         st.stop()
+    api_public = bool((backend_health() or {}).get("public"))
+    if is_public_mode() and mode is not None and not api_public:
+        st.error("Configuration error: this dashboard is the read-only public demo but its API accepts changes. "
+                 "Start the API with DEMO_PUBLIC=true as well.")
+        st.stop()
     DEMO = is_demo_mode() or mode == "demo"
+    PUBLIC = is_public_mode() or (DEMO and api_public)
     # Choice order: the picker (session), then ?theme= in the URL, then the last saved choice, then the default.
     chosen = ui.resolve_theme(st.session_state.get("theme"), ui.resolve_theme(st.query_params.get("theme"), load_saved_theme()))
     T = ui.get_theme(chosen)
@@ -1127,6 +1179,9 @@ def main():
     html('<p class="tagline">Financial signal · price setup · news trend · what it means for your portfolio.</p>')
     if DEMO:
         html(ui.demo_banner())
+    if PUBLIC:
+        st.caption("Read-only public demo: explore, analyze and plan freely (try a deposit amount on the Plan tab). "
+                   "Saving, scanning and logging are turned off so every visitor sees the same sample data.")
 
     tab_overview, tab_plan, tab_analyze, tab_scout, tab_news, tab_chat = st.tabs(
         ["Overview", "Plan", "Analyze", "Scout", "News", say("Chat", "Chat (off)")])

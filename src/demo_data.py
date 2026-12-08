@@ -53,8 +53,31 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 
+_TRUE = ("1", "true", "yes", "on")
+
+
 def is_demo_mode() -> bool:
-    return os.getenv("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
+    return os.getenv("DEMO_MODE", "false").strip().lower() in _TRUE
+
+
+def public_mode_requested() -> bool:
+    """DEMO_PUBLIC is set: the restricted, read-only variant of the demo meant for public hosting."""
+    return os.getenv("DEMO_PUBLIC", "false").strip().lower() in _TRUE
+
+
+def is_public_mode() -> bool:
+    """Read-only public demo: visitors can explore and calculate, but nothing changes the shared demo state.
+
+    Public mode exists only on top of demo mode; check_public_mode() refuses DEMO_PUBLIC without DEMO_MODE."""
+    return public_mode_requested() and is_demo_mode()
+
+
+def check_public_mode() -> None:
+    """Fail closed: DEMO_PUBLIC without DEMO_MODE would run the real app believing it is restricted."""
+    if public_mode_requested() and not is_demo_mode():
+        raise DemoIsolationError(
+            "DEMO_PUBLIC requires DEMO_MODE=true: the read-only public mode exists only for the synthetic demo."
+        )
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +99,30 @@ DEMO_STATE_ROOT = Path("/dev/null/stockhelpagent-demo-state")
 
 _demo_state: Dict[str, Tuple[bytes, float]] = {}        # file name -> (content, time written)
 _demo_state_lock = threading.Lock()
+_demo_state_frozen = False                               # public mode: no change after the starting state is built
+
+
+class PublicDemoReadOnly(RuntimeError):
+    """Something tried to change the shared demo state in the read-only public demo."""
+
+
+def freeze_demo_state() -> None:
+    """Public mode: from now on the in-memory store refuses every write and removal (see backend/main.py, which
+    also makes the in-memory database read-only).  A code path that would change shared state fails loudly."""
+    global _demo_state_frozen
+    if not is_public_mode():
+        raise RuntimeError("freeze_demo_state() is for the read-only public demo only")
+    with _demo_state_lock:
+        _demo_state_frozen = True
+
+
+def demo_state_frozen() -> bool:
+    return _demo_state_frozen
+
+
+def _refuse_if_frozen(key: str) -> None:
+    if _demo_state_frozen:
+        raise PublicDemoReadOnly(f"the public demo is read-only; refusing to change {key}")
 
 
 def cache_root() -> Path:
@@ -100,6 +147,7 @@ def atomic_write_bytes(path: Any, data: bytes) -> None:
     key = _demo_key(path)
     if key is not None:
         with _demo_state_lock:
+            _refuse_if_frozen(key)
             _demo_state[key] = (bytes(data), time.time())
         return
     path = Path(path)
@@ -163,6 +211,7 @@ def remove_cache_file(path: Any) -> None:
         Path(path).unlink(missing_ok=True)
         return
     with _demo_state_lock:
+        _refuse_if_frozen(key)
         _demo_state.pop(key, None)
 
 
@@ -513,6 +562,7 @@ def apply_demo_config(config: Dict[str, Any]) -> Dict[str, Any]:
 DAYS = 2520                                         # ten years of business days: the longest period any caller asks for
 _PERIOD_DAYS = {"1d": 1, "5d": 5, "1mo": 21, "3mo": 63, "6mo": 126, "ytd": None, "1y": 252, "2y": 504,
                 "5y": 1260, "10y": 2520, "max": 2520}
+CHART_PERIODS = frozenset(_PERIOD_DAYS)              # every period the synthetic history can serve
 _TAIL = 260                                         # the shaped final trading year
 
 # Level relative to the final price, at fractions of the final trading year.
@@ -905,6 +955,7 @@ def install_if_demo_mode() -> bool:
     Runs from ``src/__init__.py`` before any other module in the package is imported, so it precedes
     every environment read, provider construction and network client in the codebase.
     """
+    check_public_mode()          # 0) DEMO_PUBLIC without DEMO_MODE must not run the real app
     if not is_demo_mode():
         return False
     assert_isolated()            # 1) fail closed before anything can read a credential

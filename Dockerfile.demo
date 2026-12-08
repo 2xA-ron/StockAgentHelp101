@@ -1,0 +1,66 @@
+# Container image for the PUBLIC DEMO of StockHelpAgent101 (synthetic data, no credentials, no network needed).
+# The full application keeps its own Dockerfile and docker-compose.yml; this file builds the demo only.
+#
+#   docker build -f Dockerfile.demo -t stockhelpagent-demo .                  # runtime image (read-only public demo)
+#   docker build -f Dockerfile.demo --target test -t stockhelpagent-demo:test .   # same image plus the test suite
+#
+# Run it with the restrictions in docker-compose.demo.yml (read-only root filesystem, no capabilities, resource
+# limits, no outbound network).  The image starts the read-only public demo (DEMO_PUBLIC=true) by default.
+
+# Python 3.14 on Debian 13 (trixie), pinned by digest so a rebuild uses exactly this base.
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore
+
+# Dependencies: every package pinned and hash-checked, wheels only (nothing is compiled from source).
+COPY requirements-demo.txt /tmp/requirements-demo.txt
+RUN pip install --require-hashes --only-binary=:all: -r /tmp/requirements-demo.txt \
+    && pip check \
+    && rm /tmp/requirements-demo.txt
+
+# The application: only what the demo runs.  Owned by root and not writable by the user that runs it.
+WORKDIR /app
+COPY backend/ /app/backend/
+COPY src/ /app/src/
+COPY config.yaml start_demo.sh /app/
+COPY .streamlit/config.toml /app/.streamlit/config.toml
+RUN python -m compileall -q /app/backend /app/src \
+    && chmod -R a+rX,go-w /app \
+    && useradd --system --uid 10001 --gid nogroup --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin demo
+
+# Non-root, numeric so a runtime can verify it is not root.  HOME does not exist: nothing may be written there.
+USER 10001:65534
+ENV HOME=/nonexistent \
+    DEMO_PUBLIC=true
+
+# Only the dashboard is exposed.  The API listens on 127.0.0.1 inside the container and is never published.
+EXPOSE 8501
+# Healthy = the API and the dashboard both answer 200 (checked in bash: no interpreter is started per check).
+HEALTHCHECK --interval=30s --timeout=8s --start-period=180s --retries=3 CMD ["/app/start_demo.sh", "--healthcheck"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/app/start_demo.sh", "--foreground"]
+
+
+# --------------------------------------------------------------------------------------------------- tests
+# The runtime image plus the full test suite and its test-only dependencies (never present in the runtime image):
+# pytest, httpx, and the full application's packages that some tests import.  Hash-locked like the runtime set;
+# --no-deps installs exactly the listed files, and pip check confirms every dependency is satisfied.
+FROM runtime AS test
+USER root
+COPY requirements-demo-test.txt /tmp/requirements-demo-test.txt
+RUN pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-demo-test.txt \
+    && pip check \
+    && rm /tmp/requirements-demo-test.txt
+COPY tests/ /app/tests/
+COPY main.py /app/main.py
+RUN chmod -R a+rX,go-w /app
+USER 10001:65534
+# The suite runs against the image's own read-only files: no cache folder, no bytecode, no writable home.
+ENV DEMO_PUBLIC=false
+HEALTHCHECK NONE
+ENTRYPOINT []
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rs", "tests"]

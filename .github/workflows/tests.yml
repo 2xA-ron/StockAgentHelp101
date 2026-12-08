@@ -1,0 +1,155 @@
+# Verifies the public showcase repository: the full test suite (online and with no network at all) inside the
+# demo's own test image, and the runtime image deployed exactly as docker-compose.demo.yml describes it, with its
+# security restrictions checked.  It builds and checks only; nothing is published or deployed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: Test suite (${{ matrix.network }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [online, offline]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the test image (pinned, hash-checked dependencies)
+        run: docker build -f Dockerfile.demo --target test -t stockhelpagent-demo:test .
+
+      - name: Run the tests (${{ matrix.network }})
+        shell: bash
+        run: |
+          # offline: the container has no network interface but loopback, so any test that still reached for the
+          # internet would fail or skip here, and is listed below.
+          net=$([ "${{ matrix.network }}" = offline ] && echo "--network none" || echo "")
+          pytest="python -m pytest -p no:cacheprovider -q -rfEs"
+          set +e
+          docker run --rm $net stockhelpagent-demo:test $pytest tests/test_demo_mode.py 2>&1 | tee demo.txt
+          demo=${PIPESTATUS[0]}
+          docker run --rm $net stockhelpagent-demo:test $pytest --ignore=tests/test_demo_mode.py tests 2>&1 | tee rest.txt
+          rest=${PIPESTATUS[0]}
+          {
+            echo "### Tests (${{ matrix.network }})"
+            echo "- Demo regression tests (tests/test_demo_mode.py): \`$(tail -n 1 demo.txt)\`"
+            echo "- Every other test: \`$(tail -n 1 rest.txt)\`"
+            echo
+            echo "Skipped, failed or erroring tests, with reasons:"
+            echo '```'
+            grep -h -E '^(SKIPPED|FAILED|ERROR) ' demo.txt rest.txt || echo "none"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $(( demo || rest ))
+
+  container:
+    name: Runtime image deployed with its restrictions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and start (docker-compose.demo.yml), waiting until healthy
+        run: docker compose -f docker-compose.demo.yml up -d --build --wait --wait-timeout 300
+
+      - name: The dashboard answers through the relay; the API is not reachable from outside
+        shell: bash
+        run: |
+          curl -fsS http://127.0.0.1:8521/_stcore/health
+          ! curl -s -m 3 http://127.0.0.1:8011/health          # API: not published
+          ! curl -s -m 3 http://127.0.0.1:8501/                # dashboard: only through the relay
+          docker run --rm --network stockhelpagent-demo_demo-internal --entrypoint python stockhelpagent-demo:local -I -c "
+          import socket, sys
+          try:
+              socket.create_connection(('demo', 8011), timeout=3); sys.exit('API reachable from the container network')
+          except ConnectionRefusedError:
+              print('API refuses connections from the container network (it listens on loopback only)')"
+
+      - name: Read-only filesystem, non-root, no capabilities, resource limits
+        shell: bash
+        run: |
+          c=stockhelpagent-demo-demo-1
+          test "$(docker inspect $c --format '{{.HostConfig.ReadonlyRootfs}} {{.Config.User}} {{.HostConfig.CapDrop}} {{.HostConfig.IpcMode}}')" = "true 10001:65534 [ALL] none"
+          test "$(docker inspect $c --format '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}} {{len .Mounts}}')" = "1073741824 1000000000 256 0"
+          docker exec $c sh -c 'grep -q "^CapEff:\s*0000000000000000" /proc/self/status && grep -q "^NoNewPrivs:\s*1" /proc/self/status'
+          docker exec $c sh -c 'for p in /x /app/x /tmp/x /var/tmp/x /nonexistent/x /dev/shm/x /usr/local/lib/python3.14/site-packages/x; do
+            if (echo x > "$p") 2>/dev/null; then echo "writable: $p"; exit 1; fi; done; echo "no writable path"'
+
+      - name: No outbound network and no external DNS (raw sockets, application code not involved)
+        shell: bash
+        run: |
+          docker exec -i stockhelpagent-demo-demo-1 python -I - <<'EOF'
+          import socket, sys
+          def dns(server, name=b"\x07example\x03com\x00"):
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+              s.sendto(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + name + b"\x00\x01\x00\x01", (server, 53))
+              reply = s.recv(512)
+              return int.from_bytes(reply[6:8], "big")                      # number of answers
+          leaks = []
+          for label, attempt in {
+              "resolve example.com": lambda: socket.getaddrinfo("example.com", 443),
+              "TCP 1.1.1.1:443": lambda: socket.create_connection(("1.1.1.1", 443), timeout=3),
+              "TCP [2606:4700:4700::1111]:443": lambda: socket.create_connection(("2606:4700:4700::1111", 443), timeout=3),
+              "UDP DNS to 8.8.8.8": lambda: dns("8.8.8.8"),
+          }.items():
+              try:
+                  attempt(); leaks.append(label)
+              except OSError as exc:
+                  print(f"blocked: {label} ({exc})")
+          try:
+              answers = dns("127.0.0.11")                                   # Docker's resolver: internal names only
+          except OSError as exc:
+              answers = 0
+              print(f"Docker resolver not reachable ({exc})")
+          print(f"Docker resolver answers for example.com: {answers}")
+          if answers:
+              leaks.append("external name resolved by Docker's resolver")
+          sys.exit(f"egress possible: {leaks}" if leaks else 0)
+          EOF
+
+      - name: Read-only public mode is enforced by the API
+        shell: bash
+        run: |
+          docker exec -i stockhelpagent-demo-demo-1 python -I - <<'EOF'
+          import json, sys, urllib.error, urllib.request
+          H = {"X-API-Key": "demo-only-not-a-secret-change-me", "Content-Type": "application/json"}
+          def status(method, path, body=None):
+              req = urllib.request.Request("http://127.0.0.1:8011" + path, method=method, headers=H,
+                                           data=json.dumps(body).encode() if body is not None else None)
+              try:
+                  return urllib.request.urlopen(req, timeout=120).status
+              except urllib.error.HTTPError as exc:
+                  return exc.code
+          health = json.load(urllib.request.urlopen("http://127.0.0.1:8011/health"))
+          assert health == {"status": "ok", "mode": "demo", "public": True}, health
+          assert status("PUT", "/portfolio/manual", {"cash": 1, "holdings": []}) == 403
+          assert status("POST", "/monitor/scan") == 403
+          assert status("POST", "/analyze", {"symbol": "CRVN"}) == 200
+          print("public mode: changes refused (403), calculations served (200)")
+          EOF
+
+      - name: Stops cleanly on SIGTERM
+        if: always()
+        shell: bash
+        run: |
+          docker compose -f docker-compose.demo.yml logs --no-color demo | tail -n 20
+          docker compose -f docker-compose.demo.yml stop -t 15 demo
+          test "$(docker inspect stockhelpagent-demo-demo-1 --format '{{.State.ExitCode}}')" = 0
+          docker compose -f docker-compose.demo.yml down

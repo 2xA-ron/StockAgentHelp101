@@ -1,12 +1,32 @@
 .env
+.env.*
 .env.example
 .venv
 venv
 __pycache__
+**/__pycache__
 *.pyc
+**/*.pyc
 *.pyo
+**/*.pyo
 .git
+.github
 .pytest_cache
 README.md
 migrations
 StockHelpAgent101.zip
+*.zip
+
+# Local state and caches: never part of an image (the demo keeps its state in memory)
+.cache
+.cache_demo
+.run
+.run_demo
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Editors
+.idea
+.vscode
